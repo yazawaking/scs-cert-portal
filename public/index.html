@@ -1,0 +1,217 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="referrer" content="no-referrer" />
+  <title>SCS評価ドットコム 専門家確認ポータル（無償・二重盲検）</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="header-inner">
+      <a href="/" class="brand" id="nav-home">
+        <span class="brand-badge">★3</span>
+        <span class="brand-title">SCS評価ドットコム 専門家確認ポータル</span>
+      </a>
+      <nav class="header-nav" aria-label="主要メニュー">
+        <a href="/" class="nav-link" id="link-gate">提出トップ</a>
+        <a href="/pickup" class="nav-link" id="link-pickup">状況確認・受取</a>
+        <div id="auth-area" class="auth-area">
+          <button type="button" id="btn-header-signin" class="btn btn-sm btn-outline-light">Googleでサインイン</button>
+          <span id="auth-user-chip" class="user-chip hidden"></span>
+          <button type="button" id="btn-header-signout" class="btn btn-sm btn-outline-light hidden">ログアウト</button>
+        </div>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    <div id="global-alert" class="alert hidden" role="alert"></div>
+    <div id="signin-fallback" class="alert alert-warn hidden" role="alert">
+      ポップアップがブロックされたか、埋め込み画面ではサインインが完了しませんでした。
+      <a id="open-standalone-link" href="#" target="_blank" rel="noopener noreferrer">新しいタブで開いてサインイン</a>
+    </div>
+
+    <!-- View 1: Entry Gate (.scs-handoff.json ONLY) -->
+    <section id="view-gate" class="view">
+      <div class="hero card">
+        <div class="eyebrow">登録セキスペ 無償確認プロジェクト（中川 紘輔 / 第029779号）</div>
+        <h1>専門家確認の提出ゲート</h1>
+        <p class="lead">
+          このポータルでは白紙の申請フォームを設けていません。<br />
+          まずは『SCS評価ドットコム』で自己診断・規程作成・全項目クリアを完了し、出力された引き継ぎファイル（<code>.scs-handoff.json</code>）をアップロードしてください。
+        </p>
+
+        <div class="trust-grid">
+          <div class="trust-pill">✓ 社名・法人番号と回答データを物理的に分離</div>
+          <div class="trust-pill">✓ 受取鍵（K_pickup）は手元のみに保持</div>
+          <div class="trust-pill">✓ 黒塗り画像から位置情報・メタデータを強制除去</div>
+        </div>
+
+        <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="引き継ぎファイルをドロップまたは選択">
+          <div class="drop-icon" aria-hidden="true">📄</div>
+          <p class="drop-title">ここに <code>.scs-handoff.json</code> をドロップ</p>
+          <p class="drop-sub">または下のボタンからファイルを選択（上限 512KB）</p>
+          <input type="file" id="handoff-file-input" accept=".json,application/json" class="sr-only" />
+          <button type="button" id="btn-select-handoff" class="btn btn-primary btn-lg">引き継ぎファイルを選択する</button>
+        </div>
+
+        <div class="gate-footer">
+          <p>まだファイルをお持ちでない方はこちら：</p>
+          <a id="link-product1" href="https://yazawaking.github.io/scs-commons/" target="_blank" rel="noopener noreferrer" class="btn btn-outline">
+            まずは『SCS評価ドットコム』で診断・規程作成を完了する →
+          </a>
+        </div>
+      </div>
+
+      <div class="card info-card">
+        <h2>提出から受取までの3ステップ</h2>
+        <ol class="step-list">
+          <li><strong>匿名化プレビュー確認：</strong>引き継ぎファイル内の社名・担当者名・メールアドレス・IPアドレスが自動置換されたことを確認します。</li>
+          <li><strong>黒塗り証跡3点＋1点（任意）：</strong>ブラウザ上で直接黒塗りして位置情報等を削除します。画像は端末外に出る前に圧縮（180KB以下）されます。</li>
+          <li><strong>法人ドメイン確認と提出：</strong>Googleアカウントで法人メールを確認して提出します。完了時に発行される受取URL（<code>#CASE-XXXX.鍵</code>）を大切に保管してください。</li>
+        </ol>
+        <p class="note-box">
+          <strong>Google Workspace をお使いでない企業様（Microsoft 365 等）へ：</strong><br />
+          既存の法人メールアドレスのまま無料の Google アカウントを作成（<a href="https://accounts.google.com/SignUpWithoutGmail" target="_blank" rel="noopener noreferrer">accounts.google.com/SignUpWithoutGmail</a>）してサインインできます（フリーメール不可）。
+        </p>
+      </div>
+    </section>
+
+    <!-- View 2: Apply Flow (requires validated .scs-handoff.json in memory) -->
+    <section id="view-apply" class="view hidden">
+      <div class="card">
+        <div class="section-head">
+          <h2>1. 引き継ぎデータの検証結果と匿名化プレビュー</h2>
+          <button type="button" id="btn-reset-handoff" class="btn btn-sm btn-outline">別のファイルを選び直す</button>
+        </div>
+        <div id="preflight-summary" class="summary-grid"></div>
+        <div class="preview-box">
+          <h3>専門家側に渡る匿名化後の構成図プレビュー</h3>
+          <img id="scrubbed-svg-img" class="svg-preview" alt="匿名化済みネットワーク境界構成図" />
+          <details class="details-block">
+            <summary>匿名化後の自由記述テキストを確認する（<span id="scrub-count">0</span>件）</summary>
+            <div id="scrubbed-notes-list" class="scrub-notes"></div>
+          </details>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>2. 急所スクショの黒塗りアップロード（必須3点＋任意1点）</h2>
+        <p class="helper">
+          画像を選択し、社名・個人名・メールアドレス・IPアドレス・テナントID等の箇所をドラッグ（スマホは指でなぞる）して黒塗りしてください。送信前にブラウザ内で再エンコード（180KB以下）され、撮影情報・位置情報も強制除去されます。
+        </p>
+        <div id="evidence-slots" class="evidence-grid"></div>
+      </div>
+
+      <div class="card">
+        <h2>3. 確認事項への同意・法人確認・提出</h2>
+        <div class="consent-list">
+          <label class="consent-item">
+            <input type="checkbox" id="chk-truth" />
+            <span>提出する自己評価・証跡画像が事実に基づいていることを確認しました（真実性責任 / SCS-710 4.2.3）。</span>
+          </label>
+          <label class="consent-item">
+            <input type="checkbox" id="chk-nonwarranty" />
+            <span>本確認は無償コミュニティによる支援であり、事故・損害に対する法的保証を伴わないことに同意します（SCS-710 4.2.5）。</span>
+          </label>
+          <label class="consent-item">
+            <input type="checkbox" id="chk-async" />
+            <span>完全非同期での確認であり、1法人同時1件まで・提出データは確認完了または14日後に削除されることに同意します。</span>
+          </label>
+        </div>
+
+        <div class="turnstile-wrap">
+          <div id="turnstile-container"></div>
+          <p id="turnstile-note" class="helper small"></p>
+        </div>
+
+        <div class="submit-actions">
+          <button type="button" id="btn-submit-case" class="btn btn-primary btn-lg">
+            Googleアカウントで法人確認して提出する
+          </button>
+          <p class="helper small">※ 提出直前にブラウザ内で専用の受取鍵（K_pickup）を生成します。受取鍵は当サーバーへ一切送信されません。</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- View 3: Submission Complete Receipt -->
+    <section id="view-complete" class="view hidden">
+      <div class="card receipt-card">
+        <div class="status-pill ok">提出を受け付けました</div>
+        <h2>受取控えを必ず保存してください</h2>
+        <p class="lead">
+          当ポータルは社名と評価データを分離し、受取鍵（<code>K_pickup</code>）を保存していません。<br />
+          <strong>この画面を閉じると受取URLは二度と再表示できません。</strong>
+        </p>
+
+        <div class="receipt-box">
+          <div class="receipt-row">
+            <span class="label">匿名案件番号</span>
+            <code id="rcpt-case-id" class="mono-lg"></code>
+          </div>
+          <div class="receipt-row">
+            <span class="label">専用受取URL（#以降はサーバー未送信）</span>
+            <code id="rcpt-url" class="mono-break"></code>
+          </div>
+          <div class="receipt-row">
+            <span class="label">自動事前チェック</span>
+            <span id="rcpt-audit-summary"></span>
+          </div>
+        </div>
+
+        <div class="btn-row">
+          <button type="button" id="btn-download-receipt" class="btn btn-primary">受取控え（.txt）をダウンロード</button>
+          <button type="button" id="btn-copy-receipt-url" class="btn btn-outline">受取URLをコピー</button>
+          <a id="btn-goto-pickup" href="/pickup" class="btn btn-outline">状況確認画面へ →</a>
+        </div>
+      </div>
+    </section>
+
+    <!-- View 4: Pickup / Status Viewer -->
+    <section id="view-pickup" class="view hidden">
+      <div class="card">
+        <h1>確認状況の照会・受取</h1>
+        <p class="helper">
+          提出時に保存した受取URL（<code>#CASE-XXXX.鍵</code>）を開くか、案件番号（<code>CASE-...</code>）を入力して現在の審査状況を確認できます。
+        </p>
+        <div class="pickup-form">
+          <label for="pickup-case-input" class="sr-only">匿名案件番号</label>
+          <input type="text" id="pickup-case-input" class="text-input" placeholder="CASE-XXXXXXXXXXXXXXXXXXXXXXXXXX" />
+          <button type="button" id="btn-check-status" class="btn btn-primary">状況を確認する</button>
+        </div>
+        <p id="pickup-key-status" class="helper small"></p>
+        <div id="pickup-result" class="pickup-result hidden"></div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <p>運営：SCS評価ドットコム（情報処理安全確保支援士 中川 紘輔 / 登録番号：第029779号）</p>
+    <p>※ 入力された法人番号・メールアドレス・評価データは完全分離管理され、公開・第三者提供・AI再学習には一切利用されません。</p>
+  </footer>
+
+  <!-- Canvas Redaction Modal -->
+  <div id="redact-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="redact-modal-title">
+    <div class="modal-content">
+      <div class="modal-head">
+        <h3 id="redact-modal-title">黒塗り編集（ドラッグで隠す）</h3>
+        <button type="button" id="btn-redact-close" class="btn btn-sm btn-outline">閉じる</button>
+      </div>
+      <p class="helper small">社名・メール・IPアドレス・個人名・テナントID等の箇所を黒い四角で覆ってください。</p>
+      <div class="canvas-wrap">
+        <canvas id="redact-canvas"></canvas>
+      </div>
+      <div class="modal-actions">
+        <button type="button" id="btn-redact-undo" class="btn btn-outline">1つ戻す</button>
+        <button type="button" id="btn-redact-clear" class="btn btn-outline">黒塗りをリセット</button>
+        <button type="button" id="btn-redact-save" class="btn btn-primary">この内容で確定（EXIF除去・圧縮）</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit" async defer></script>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

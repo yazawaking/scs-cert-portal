@@ -1,0 +1,112 @@
+{
+  "entities": {
+    "UserPrivate": {
+      "title": "User Private Consent Record (Vault A)",
+      "description": "Owner-only consent and sign-in metadata in scs-vault-a-identity. Contains NO blind_case_id, NO security assessment answers, and NO evidence.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "description": "Firebase Auth UID", "maxLength": 128 },
+        "email": { "type": "string", "description": "Verified corporate Google account email", "maxLength": 320 },
+        "agreedTermsVersion": { "type": "string", "description": "Accepted submission terms version", "maxLength": 32 },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Last updated timestamp" }
+      },
+      "required": ["uid", "email", "agreedTermsVersion", "updatedAt"]
+    },
+    "IdentityLock": {
+      "title": "Corporate Identity & Rate-Lock Record (Vault A, Server-Only)",
+      "description": "Server-only corporate identity and simultaneous-case lock in scs-vault-a-identity. Strictly NO blind_case_id or answers.",
+      "type": "object",
+      "properties": {
+        "org_hash": { "type": "string", "maxLength": 64, "pattern": "^[0-9a-f]{64}$" },
+        "corporate_number": { "type": "string", "maxLength": 13, "pattern": "^[1-9][0-9]{12}$" },
+        "org_name": { "type": "string", "maxLength": 200 },
+        "hq_location": { "type": "string", "maxLength": 300 },
+        "representative_title": { "type": "string", "maxLength": 100 },
+        "representative_name": { "type": "string", "maxLength": 100 },
+        "verified_email": { "type": "string", "maxLength": 320 },
+        "submitter_uid": { "type": "string", "maxLength": 128 },
+        "active_case_lock_until": { "type": "string", "maxLength": 40 },
+        "submit_count_24h": { "type": "number" },
+        "window_start_at": { "type": "string", "maxLength": 40 },
+        "created_at": { "type": "string", "maxLength": 40 },
+        "updated_at": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["org_hash", "corporate_number", "org_name", "verified_email", "submitter_uid", "submit_count_24h", "window_start_at", "created_at", "updated_at"]
+    },
+    "SystemSecret": {
+      "title": "Server Cryptographic Secret (Vault A, Server-Only)",
+      "description": "Auto-bootstrapped CSPRNG HMAC pepper and Ed25519 key material accessible strictly via Admin SDK.",
+      "type": "object",
+      "properties": {
+        "value_b64": { "type": "string", "maxLength": 4096 },
+        "created_at": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["value_b64", "created_at"]
+    },
+    "BlindCase": {
+      "title": "Anonymous Assessment Case (Vault B, Server-Only)",
+      "description": "PII-scrubbed assessment data and client_wrapped_identity envelope in scs-vault-b-blind. Strictly NO org_name, corporate_number, verified_email, org_hash, uid, or IP.",
+      "type": "object",
+      "properties": {
+        "blind_case_id": { "type": "string", "maxLength": 40, "pattern": "^CASE-[0-9A-HJKMNP-TV-Z]{16,32}$" },
+        "created_date_bucket": { "type": "string", "maxLength": 10, "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+        "expires_at": { "type": "string", "maxLength": 40 },
+        "status": { "type": "string", "enum": ["QUEUED_AI", "AUTO_REJECTED", "QUEUED_HUMAN", "APPROVED_READY", "PURGED"] },
+        "rule_dictionary_version": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["blind_case_id", "created_date_bucket", "expires_at", "status", "rule_dictionary_version"]
+    },
+    "BlindEvidence": {
+      "title": "Redacted EXIF-Stripped Evidence Image (Vault B, Server-Only)",
+      "description": "Single JPEG evidence image (<=180KB raw) stored in scs-vault-b-blind.",
+      "type": "object",
+      "properties": {
+        "evidence_id": { "type": "string", "maxLength": 64 },
+        "blind_case_id": { "type": "string", "maxLength": 40 },
+        "slot_id": { "type": "string", "enum": ["ev_mfa", "ev_backup", "ev_endpoint", "ev_router"] },
+        "jpeg_b64": { "type": "string", "maxLength": 260000 },
+        "sha256": { "type": "string", "maxLength": 64 },
+        "expires_at": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["evidence_id", "blind_case_id", "slot_id", "jpeg_b64", "sha256", "expires_at"]
+    },
+    "TurnstileConsumption": {
+      "title": "Turnstile Single-Use Token Hash (Vault B, Server-Only)",
+      "description": "Replay-prevention record storing only SHA-256 of consumed Turnstile tokens.",
+      "type": "object",
+      "properties": {
+        "token_hash": { "type": "string", "maxLength": 64 },
+        "action": { "type": "string", "maxLength": 32 },
+        "consumed_at": { "type": "string", "maxLength": 40 },
+        "expires_at": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["token_hash", "action", "consumed_at", "expires_at"]
+    }
+  },
+  "firestore": {
+    "/users_private/{userId}": {
+      "schema": "UserPrivate",
+      "description": "Vault A owner-scoped consent metadata"
+    },
+    "/identities/{orgHash}": {
+      "schema": "IdentityLock",
+      "description": "Vault A server-only corporate identity & lock"
+    },
+    "/system_secrets/{secretId}": {
+      "schema": "SystemSecret",
+      "description": "Vault A server-only CSPRNG secrets"
+    },
+    "/blind_cases/{blindCaseId}": {
+      "schema": "BlindCase",
+      "description": "Vault B server-only anonymous assessment case"
+    },
+    "/blind_evidences/{evidenceId}": {
+      "schema": "BlindEvidence",
+      "description": "Vault B server-only redacted JPEG evidence"
+    },
+    "/turnstile_consumptions/{tokenHash}": {
+      "schema": "TurnstileConsumption",
+      "description": "Vault B server-only Turnstile replay cache"
+    }
+  }
+}

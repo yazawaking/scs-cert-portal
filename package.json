@@ -1,0 +1,22 @@
+{
+  "name": "scs-cert-portal",
+  "version": "0.1.0",
+  "private": true,
+  "description": "SCS評価ドットコム 専門家確認・二重盲検Split-Vault基盤 (Product 2 / Phase 2A)",
+  "scripts": {
+    "build:server": "tsc -p tsconfig.json",
+    "build:client": "esbuild src/client/app.ts --bundle --format=esm --platform=browser --target=es2022 --minify --outfile=public/app.js",
+    "build": "npm run build:server && npm run build:client",
+    "start": "node dist/src/server.js",
+    "test": "npm run build:server && node --test dist/tests/phase2a_security.test.js"
+  },
+  "dependencies": {
+    "firebase": "^11.6.0",
+    "firebase-admin": "^13.2.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.0"
+  }
+}
