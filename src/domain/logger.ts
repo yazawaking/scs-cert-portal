@@ -1,16 +1,11 @@
 export type SafeLogEvent =
   | "server_started"
-  | "http_request"
-  | "handoff_preflight_ok"
-  | "handoff_preflight_rejected"
-  | "case_submitted"
-  | "case_submit_rejected"
-  | "stage1_auto_rejected"
-  | "pickup_status_ok"
-  | "pickup_redeemed_and_purged"
-  | "pickup_reject_acked_and_purged"
-  | "reviewer_decision"
-  | "crypto_verify"
+  | "telemetry_recorded"
+  | "telemetry_rejected"
+  | "pdca_recorded"
+  | "pdca_rejected"
+  | "benchmarks_queried"
+  | "backlog_queried"
   | "rate_limited"
   | "internal_error";
 
@@ -21,13 +16,11 @@ export interface SafeLogPayload {
   statusCode?: number;
   code?: string;
   durationMs?: number;
-  mode?: string;
 }
 
 /**
- * Structured allowlist logger.
- * Structurally excludes corporate_number, org_name, verified_email,
- * K_pickup, customAnswers, Authorization tokens, and raw request bodies.
+ * Allowlist-only structured logger.
+ * Never logs IPs, headers, notes, or user payloads.
  */
 export function logSafeEvent(entry: SafeLogPayload): void {
   const safeRecord: Record<string, string | number> = {
@@ -43,6 +36,5 @@ export function logSafeEvent(entry: SafeLogPayload): void {
   if (typeof entry.durationMs === "number" && Number.isFinite(entry.durationMs)) {
     safeRecord.durationMs = Math.round(entry.durationMs);
   }
-  if (typeof entry.mode === "string") safeRecord.mode = entry.mode.slice(0, 32);
   process.stdout.write(`${JSON.stringify(safeRecord)}\n`);
 }

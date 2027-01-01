@@ -1,24 +1,19 @@
 {
   "name": "scs-cert-portal",
-  "version": "0.2.0",
+  "version": "3.0.0",
   "private": true,
-  "description": "SCS評価ドットコム 専門家確認・3層Vault・耐量子ハイブリッド署名基盤 (Product 2 / v2.1)",
+  "description": "SCS評価ドットコム 認証ゼロ・個人情報ゼロ 匿名対策統計＆支援士PDCAハブ (v3.0)",
   "scripts": {
-    "build:vendor": "esbuild node_modules/@noble/post-quantum/ml-dsa.js --bundle --format=cjs --platform=node --target=node22 --outfile=dist/vendor/ml-dsa.cjs",
-    "build:server": "tsc -p tsconfig.json && npm run build:vendor",
-    "build:client": "esbuild src/client/app.ts --bundle --format=esm --platform=browser --target=es2022 --minify --outfile=public/app.js",
-    "build": "npm run build:server && npm run build:client",
+    "build:server": "tsc -p tsconfig.json",
+    "build": "npm run build:server",
     "start": "node dist/src/server.js",
-    "test": "npm run build:server && node --test dist/tests/phase2a_security.test.js"
+    "test": "npm run build:server && node --test dist/tests/v3_telemetry_security.test.js"
   },
   "dependencies": {
-    "@noble/post-quantum": "^0.8.2",
-    "firebase": "^11.6.0",
     "firebase-admin": "^13.2.0"
   },
   "devDependencies": {
     "@types/node": "^22.13.0",
-    "esbuild": "^0.25.0",
     "typescript": "^5.8.0"
   }
 }

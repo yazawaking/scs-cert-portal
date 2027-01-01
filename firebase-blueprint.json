@@ -1,82 +1,61 @@
 {
   "entities": {
-    "UserPrivate": {
-      "title": "User Private Consent Record (Vault A)",
-      "description": "Owner-only consent metadata in scs-vault-a-identity.",
-      "type": "object",
-      "properties": {
-        "uid": { "type": "string", "maxLength": 128 },
-        "email": { "type": "string", "maxLength": 320 },
-        "agreedTermsVersion": { "type": "string", "maxLength": 32, "pattern": "^[0-9]{4}-(0[1-9]|1[0-2])-v[0-9]+$" },
-        "updatedAt": { "type": "string", "maxLength": 40 }
-      },
-      "required": ["uid", "email", "agreedTermsVersion", "updatedAt"]
-    },
-    "IdentityLock": {
-      "title": "Corporate Identity & Lock (Vault A, Server-Only)",
-      "description": "Corporate number lock and identity. Zero blind_case_id or answers.",
-      "type": "object",
-      "properties": { "org_hash": { "type": "string", "maxLength": 64 } },
-      "required": ["org_hash"]
-    },
-    "SystemSecret": {
-      "title": "Server Secrets (Vault A, Server-Only)",
-      "description": "HMAC pepper, Hybrid Ed25519+ML-DSA-65 signing keys, reviewer allowlist, Turnstile runtime config.",
-      "type": "object",
-      "properties": { "created_at": { "type": "string", "maxLength": 40 } },
-      "required": []
-    },
-    "SystemQuota": {
-      "title": "Monthly AI Budget Circuit Breaker Counter (Vault A, Server-Only)",
-      "description": "Monthly AI invocation count capped at MAX_AI_CALLS_PER_MONTH.",
-      "type": "object",
-      "properties": {
-        "month_bucket": { "type": "string", "maxLength": 7 },
-        "count": { "type": "number" }
-      },
-      "required": ["month_bucket", "count"]
-    },
-    "BlindCase": {
-      "title": "Anonymous Assessment Case (Vault B, Server-Only)",
-      "description": "PII-scrubbed assessment + K_pickup envelope. Purged immediately on pickup or 14d TTL.",
-      "type": "object",
-      "properties": { "blind_case_id": { "type": "string", "maxLength": 40 } },
-      "required": ["blind_case_id"]
-    },
-    "BlindEvidence": {
-      "title": "Redacted JPEG Evidence (Vault B, Server-Only)",
-      "description": "EXIF-stripped JPEG <= 180KB. Purged immediately on reject/pickup.",
-      "type": "object",
-      "properties": { "evidence_id": { "type": "string", "maxLength": 64 } },
-      "required": ["evidence_id"]
-    },
-    "TurnstileConsumption": {
-      "title": "Turnstile Replay Hash (Vault B, Server-Only)",
-      "description": "Single-use SHA-256 of Turnstile token.",
-      "type": "object",
-      "properties": { "token_hash": { "type": "string", "maxLength": 64 } },
-      "required": ["token_hash"]
-    },
-    "TelemetryEvent": {
-      "title": "Anonymous Statistical Telemetry (Vault C, Server-Only)",
-      "description": "ASCII-only k-anonymized coarse industry/band/IT-stack/gap statistics. Zero PII or join keys.",
+    "TelemetryEventV3": {
+      "title": "Anonymous Security Posture Telemetry (Vault C, Server-Only)",
+      "description": "ASCII-only non-identifying 16-industry, size, supply-tier, IT-stack, and initial/remaining 81-criteria gap vector.",
       "type": "object",
       "properties": {
         "schema_version": { "type": "string", "maxLength": 16 },
         "month_bucket": { "type": "string", "maxLength": 7 },
-        "outcome": { "type": "string", "enum": ["APPROVED", "REJECTED", "AUTO_REJECTED"] }
+        "actor_event": { "type": "string", "maxLength": 32 },
+        "industry": { "type": "string", "maxLength": 32 },
+        "employee_band": { "type": "string", "maxLength": 16 },
+        "supply_tier": { "type": "string", "maxLength": 24 },
+        "region_block": { "type": "string", "maxLength": 24 },
+        "applicable_count": { "type": "number" },
+        "cleared_count": { "type": "number" }
       },
-      "required": ["schema_version", "month_bucket", "outcome"]
+      "required": ["schema_version", "month_bucket", "actor_event", "industry", "employee_band", "supply_tier", "region_block", "applicable_count", "cleared_count"]
+    },
+    "PdcaSignalV3": {
+      "title": "RISS & Practitioner PDCA Signal (Vault C, Server-Only)",
+      "description": "Structured feedback linked to SCS criterion IDs or workbench components, with PII-scrubbed optional improvement notes.",
+      "type": "object",
+      "properties": {
+        "schema_version": { "type": "string", "maxLength": 16 },
+        "month_bucket": { "type": "string", "maxLength": 7 },
+        "target_type": { "type": "string", "maxLength": 24 },
+        "target_id": { "type": "string", "maxLength": 32 },
+        "signal_code": { "type": "string", "maxLength": 32 },
+        "actor_role": { "type": "string", "maxLength": 24 },
+        "review_duration_band": { "type": "string", "maxLength": 16 },
+        "scrubbed_note": { "type": "string", "maxLength": 320 }
+      },
+      "required": ["schema_version", "month_bucket", "target_type", "target_id", "signal_code", "actor_role", "review_duration_band"]
+    },
+    "PowConsumption": {
+      "title": "Proof-of-Work Nonce Replay Guard (Vault C, Server-Only)",
+      "description": "Short-lived SHA-256 hash of consumed PoW solutions to block replay floods.",
+      "type": "object",
+      "properties": {
+        "pow_hash": { "type": "string", "maxLength": 64 },
+        "expires_at": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["pow_hash", "expires_at"]
     }
   },
   "firestore": {
-    "/users_private/{userId}": { "schema": "UserPrivate", "description": "Vault A owner-scoped consent metadata" },
-    "/identities/{orgHash}": { "schema": "IdentityLock", "description": "Vault A server-only corporate lock" },
-    "/system_secrets/{secretId}": { "schema": "SystemSecret", "description": "Vault A server-only cryptographic keys and allowlist" },
-    "/system_quotas/{monthId}": { "schema": "SystemQuota", "description": "Vault A server-only AI circuit breaker quota" },
-    "/blind_cases/{blindCaseId}": { "schema": "BlindCase", "description": "Vault B server-only anonymous assessment case" },
-    "/blind_evidences/{evidenceId}": { "schema": "BlindEvidence", "description": "Vault B server-only redacted JPEG evidence" },
-    "/turnstile_consumptions/{tokenHash}": { "schema": "TurnstileConsumption", "description": "Vault B server-only Turnstile replay cache" },
-    "/telemetry_events/{eventId}": { "schema": "TelemetryEvent", "description": "Vault C server-only anonymous statistical telemetry" }
+    "/telemetry_events/{eventId}": {
+      "schema": "TelemetryEventV3",
+      "description": "Server-only anonymous security posture telemetry"
+    },
+    "/pdca_signals/{signalId}": {
+      "schema": "PdcaSignalV3",
+      "description": "Server-only structured RISS PDCA feedback"
+    },
+    "/pow_consumptions/{powHash}": {
+      "schema": "PowConsumption",
+      "description": "Server-only PoW replay cache"
+    }
   }
 }
