@@ -7,11 +7,7 @@ import {
   signOut,
   User
 } from "firebase/auth";
-import {
-  doc,
-  getFirestore,
-  setDoc
-} from "firebase/firestore";
+import { doc, getFirestore, setDoc } from "firebase/firestore";
 import firebaseConfig from "../../firebase-applet-config.json";
 
 declare global {
@@ -60,12 +56,23 @@ interface PreflightResponse {
   };
 }
 
+interface RejectionPreset {
+  code: string;
+  label: string;
+}
+
+interface ReviewerQueueItem {
+  blind_case_id: string;
+  lane: string;
+  created_date_bucket: string;
+  evidence_count: number;
+  deterministic_score: number;
+  flags: string[];
+  summary_lines: string[];
+  recommended_minutes: number;
+}
+
 enum OperationType {
-  CREATE = "create",
-  UPDATE = "update",
-  DELETE = "delete",
-  LIST = "list",
-  GET = "get",
   WRITE = "write"
 }
 
@@ -73,15 +80,20 @@ const app = initializeApp(firebaseConfig);
 const auth = getAuth(app);
 const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 
-let currentUser: User | null = null;
 let loadedHandoff: Record<string, unknown> | null = null;
 let preflightData: PreflightResponse | null = null;
 let turnstileSiteKey = "1x00000000000000000000AA";
+let turnstileIsTestKey = true;
 let turnstileWidgetId: string | null = null;
 let turnstileToken = "";
+let pickupTurnstileWidgetId: string | null = null;
+let pickupTurnstileToken = "";
 let pickupKeyFromHash = "";
 let lastReceiptText = "";
 let lastReceiptUrl = "";
+let rejectionPresets: RejectionPreset[] = [];
+let reviewerQueue: ReviewerQueueItem[] = [];
+let activeReviewerCaseId = "";
 
 const evidenceMap = new Map<EvidenceSlotId, PreparedEvidence>();
 
@@ -100,10 +112,7 @@ function handleFirestoreError(error: unknown, operationType: OperationType, path
     authInfo: {
       userId: u?.uid ?? null,
       email: u?.email ?? null,
-      emailVerified: u?.emailVerified ?? null,
-      isAnonymous: u?.isAnonymous ?? null,
-      tenantId: u?.tenantId ?? null,
-      providerInfo: u?.providerData?.map((p) => ({ providerId: p.providerId, email: p.email })) ?? []
+      emailVerified: u?.emailVerified ?? null
     }
   };
   console.error("Firestore Error: ", JSON.stringify(errInfo));
@@ -131,8 +140,8 @@ function showSignInFallback(): void {
   box.classList.remove("hidden");
 }
 
-function switchView(viewId: "view-gate" | "view-apply" | "view-complete" | "view-pickup"): void {
-  for (const id of ["view-gate", "view-apply", "view-complete", "view-pickup"]) {
+function switchView(viewId: "view-gate" | "view-apply" | "view-complete" | "view-pickup" | "view-reviewer" | "view-verify"): void {
+  for (const id of ["view-gate", "view-apply", "view-complete", "view-pickup", "view-reviewer", "view-verify"]) {
     document.getElementById(id)?.classList.toggle("hidden", id !== viewId);
   }
   window.scrollTo({ top: 0, behavior: "smooth" });
@@ -150,9 +159,7 @@ function normalizeLocalhostBeforeAuth(): boolean {
 
 async function performGoogleSignIn(): Promise<User | null> {
   if (normalizeLocalhostBeforeAuth()) return null;
-  if (window.self !== window.top) {
-    showSignInFallback();
-  }
+  if (window.self !== window.top) showSignInFallback();
   try {
     const res = await signInWithPopup(auth, new GoogleAuthProvider());
     document.getElementById("signin-fallback")?.classList.add("hidden");
@@ -180,7 +187,7 @@ async function recordConsentInVaultA(user: User): Promise<void> {
       {
         uid: user.uid,
         email: user.email ?? "",
-        agreedTermsVersion: "2026-12-v1",
+        agreedTermsVersion: "2027-01-v2",
         updatedAt: new Date().toISOString()
       },
       { merge: true }
@@ -191,7 +198,6 @@ async function recordConsentInVaultA(user: User): Promise<void> {
 }
 
 function updateAuthUI(user: User | null): void {
-  currentUser = user;
   const signInBtn = document.getElementById("btn-header-signin");
   const signOutBtn = document.getElementById("btn-header-signout");
   const chip = document.getElementById("auth-user-chip");
@@ -202,10 +208,16 @@ function updateAuthUI(user: User | null): void {
       chip.textContent = user.email ?? "サインイン済";
       chip.classList.remove("hidden");
     }
+    if (window.location.pathname === "/reviewer") {
+      void initReviewerCockpit();
+    }
   } else {
     signInBtn?.classList.remove("hidden");
     signOutBtn?.classList.add("hidden");
     chip?.classList.add("hidden");
+    document.getElementById("reviewer-signin-gate")?.classList.remove("hidden");
+    document.getElementById("reviewer-workspace")?.classList.add("hidden");
+    document.getElementById("reviewer-badge")?.classList.add("hidden");
   }
 }
 
@@ -217,18 +229,21 @@ async function loadPublicConfig(): Promise<void> {
       turnstileSiteKey?: string;
       turnstileIsTestKey?: boolean;
       product1Url?: string;
+      rejectionPresets?: RejectionPreset[];
     };
     if (cfg.turnstileSiteKey) turnstileSiteKey = cfg.turnstileSiteKey;
+    turnstileIsTestKey = Boolean(cfg.turnstileIsTestKey);
+    if (Array.isArray(cfg.rejectionPresets)) rejectionPresets = cfg.rejectionPresets;
     if (cfg.product1Url) {
       const link = document.getElementById("link-product1") as HTMLAnchorElement | null;
       if (link) link.href = cfg.product1Url;
     }
     const note = document.getElementById("turnstile-note");
-    if (note && cfg.turnstileIsTestKey) {
+    if (note && turnstileIsTestKey) {
       note.textContent = "※ 検証用ロボット確認モードで動作中です。";
     }
   } catch {
-    // Keep defaults silently
+    // keep defaults
   }
 }
 
@@ -243,15 +258,28 @@ function mountTurnstile(): void {
   turnstileWidgetId = window.turnstile.render(container, {
     sitekey: turnstileSiteKey,
     action: "submit_case",
-    callback: (token: string) => {
-      turnstileToken = token;
-    },
-    "expired-callback": () => {
-      turnstileToken = "";
-    },
-    "error-callback": () => {
-      turnstileToken = "";
-    }
+    callback: (token: string) => { turnstileToken = token; },
+    "expired-callback": () => { turnstileToken = ""; },
+    "error-callback": () => { turnstileToken = ""; }
+  });
+}
+
+function mountPickupTurnstile(): void {
+  const wrap = document.getElementById("pickup-turnstile-wrap");
+  const container = document.getElementById("pickup-turnstile-container");
+  if (!wrap || !container) return;
+  wrap.classList.remove("hidden");
+  if (!window.turnstile) {
+    window.setTimeout(mountPickupTurnstile, 300);
+    return;
+  }
+  if (pickupTurnstileWidgetId) return;
+  pickupTurnstileWidgetId = window.turnstile.render(container, {
+    sitekey: turnstileSiteKey,
+    action: "pickup_redeem",
+    callback: (token: string) => { pickupTurnstileToken = token; },
+    "expired-callback": () => { pickupTurnstileToken = ""; },
+    "error-callback": () => { pickupTurnstileToken = ""; }
   });
 }
 
@@ -296,9 +324,7 @@ function renderEvidenceSlots(): void {
       const chk = document.createElement("input");
       chk.type = "checkbox";
       chk.checked = prepared.user_confirmed_no_pii;
-      chk.addEventListener("change", () => {
-        prepared.user_confirmed_no_pii = chk.checked;
-      });
+      chk.addEventListener("change", () => { prepared.user_confirmed_no_pii = chk.checked; });
       const chkSpan = document.createElement("span");
       chkSpan.textContent = "個人情報・メール・IPが含まれていないことを確認しました";
       chkLabel.append(chk, chkSpan);
@@ -335,9 +361,7 @@ function redrawRedactionCanvas(): void {
   ctx.clearRect(0, 0, canvas.width, canvas.height);
   ctx.drawImage(activeImage, 0, 0, canvas.width, canvas.height);
   ctx.fillStyle = "#000000";
-  for (const r of activeRects) {
-    ctx.fillRect(r.x, r.y, r.w, r.h);
-  }
+  for (const r of activeRects) ctx.fillRect(r.x, r.y, r.w, r.h);
 }
 
 function openRedactionModal(slotId: EvidenceSlotId, file: File): void {
@@ -381,7 +405,6 @@ async function compressCanvasUnder180KB(sourceCanvas: HTMLCanvasElement): Promis
     const ctx = work.getContext("2d");
     if (!ctx) throw new Error("Canvas context unavailable");
     ctx.drawImage(sourceCanvas, 0, 0, work.width, work.height);
-
     for (const q of [0.78, 0.65, 0.52, 0.42]) {
       const blob = await new Promise<Blob | null>((resolve) => work.toBlob(resolve, "image/jpeg", q));
       if (blob && blob.size <= targetMax) {
@@ -401,55 +424,34 @@ async function compressCanvasUnder180KB(sourceCanvas: HTMLCanvasElement): Promis
 function bindRedactionCanvasEvents(): void {
   const canvas = document.getElementById("redact-canvas") as HTMLCanvasElement | null;
   if (!canvas) return;
-
-  const start = (clientX: number, clientY: number) => {
-    dragStart = getCanvasPoint(canvas, clientX, clientY);
-  };
-  const move = (clientX: number, clientY: number) => {
+  canvas.addEventListener("pointerdown", (e) => {
+    canvas.setPointerCapture(e.pointerId);
+    dragStart = getCanvasPoint(canvas, e.clientX, e.clientY);
+  });
+  canvas.addEventListener("pointermove", (e) => {
     if (!dragStart) return;
-    const p = getCanvasPoint(canvas, clientX, clientY);
+    const p = getCanvasPoint(canvas, e.clientX, e.clientY);
     redrawRedactionCanvas();
     const ctx = canvas.getContext("2d");
     if (ctx) {
       ctx.fillStyle = "rgba(0,0,0,0.65)";
       ctx.fillRect(dragStart.x, dragStart.y, p.x - dragStart.x, p.y - dragStart.y);
     }
-  };
-  const end = (clientX: number, clientY: number) => {
+  });
+  canvas.addEventListener("pointerup", (e) => {
     if (!dragStart) return;
-    const p = getCanvasPoint(canvas, clientX, clientY);
+    const p = getCanvasPoint(canvas, e.clientX, e.clientY);
     const w = p.x - dragStart.x;
     const h = p.y - dragStart.y;
     if (Math.abs(w) > 6 && Math.abs(h) > 6) {
-      activeRects.push({
-        x: Math.min(dragStart.x, p.x),
-        y: Math.min(dragStart.y, p.y),
-        w: Math.abs(w),
-        h: Math.abs(h)
-      });
+      activeRects.push({ x: Math.min(dragStart.x, p.x), y: Math.min(dragStart.y, p.y), w: Math.abs(w), h: Math.abs(h) });
     }
     dragStart = null;
     redrawRedactionCanvas();
-  };
-
-  canvas.addEventListener("pointerdown", (e) => {
-    canvas.setPointerCapture(e.pointerId);
-    start(e.clientX, e.clientY);
   });
-  canvas.addEventListener("pointermove", (e) => move(e.clientX, e.clientY));
-  canvas.addEventListener("pointerup", (e) => end(e.clientX, e.clientY));
-
-  document.getElementById("btn-redact-undo")?.addEventListener("click", () => {
-    activeRects.pop();
-    redrawRedactionCanvas();
-  });
-  document.getElementById("btn-redact-clear")?.addEventListener("click", () => {
-    activeRects = [];
-    redrawRedactionCanvas();
-  });
-  document.getElementById("btn-redact-close")?.addEventListener("click", () => {
-    document.getElementById("redact-modal")?.classList.add("hidden");
-  });
+  document.getElementById("btn-redact-undo")?.addEventListener("click", () => { activeRects.pop(); redrawRedactionCanvas(); });
+  document.getElementById("btn-redact-clear")?.addEventListener("click", () => { activeRects = []; redrawRedactionCanvas(); });
+  document.getElementById("btn-redact-close")?.addEventListener("click", () => { document.getElementById("redact-modal")?.classList.add("hidden"); });
   document.getElementById("btn-redact-save")?.addEventListener("click", async () => {
     if (!activeSlotId) return;
     try {
@@ -478,8 +480,19 @@ function bytesToBase64(bytes: Uint8Array): string {
   return btoa(bin);
 }
 
-function bytesToBase64Url(bytes: Uint8Array): string {
-  return bytesToBase64(bytes).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+function base64ToBlob(b64: string, mime: string): Blob {
+  const bin = atob(b64);
+  const arr = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+  return new Blob([arr], { type: mime });
+}
+
+function triggerDownload(blob: Blob, filename: string): void {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(a.href);
 }
 
 function generateBlindCaseIdClient(): string {
@@ -501,7 +514,7 @@ function generateBlindCaseIdClient(): string {
 }
 
 async function encryptIdentityWithWebCrypto(
-  identityObj: Record<string, string>,
+  identityObj: Record<string, unknown>,
   blindCaseId: string
 ): Promise<{
   kPickupB64Url: string;
@@ -517,7 +530,7 @@ async function encryptIdentityWithWebCrypto(
     enc.encode(JSON.stringify(identityObj))
   );
   return {
-    kPickupB64Url: bytesToBase64Url(rawKey),
+    kPickupB64Url: bytesToBase64(rawKey).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, ""),
     envelope: {
       algorithm: "AES-256-GCM",
       iv_b64: bytesToBase64(iv),
@@ -533,14 +546,7 @@ async function handleHandoffFile(file: File): Promise<void> {
     showAlert("引き継ぎファイルサイズが上限（512KB）を超えています。");
     return;
   }
-  let text = "";
-  try {
-    text = await file.text();
-  } catch {
-    showAlert("ファイルの読み込みに失敗しました。");
-    return;
-  }
-
+  const text = await file.text();
   try {
     const res = await fetch("/api/v1/handoff/preflight", {
       method: "POST",
@@ -567,13 +573,12 @@ function renderPreflightPreview(data: PreflightResponse): void {
   const sum = document.getElementById("preflight-summary");
   if (sum) {
     sum.textContent = "";
-    const items = [
+    for (const it of [
       { label: "確認済★3基準", value: `${data.preflight.clearedCriteria} / ${data.preflight.applicableCriteria}（免除 ${data.preflight.naCriteria}）` },
       { label: "申請法人名（内部保持のみ）", value: data.companyPreview.orgName },
       { label: "法人番号（検査数字OK）", value: data.companyPreview.corporateNumber },
       { label: "法人メールドメイン", value: data.companyPreview.deptEmailDomain }
-    ];
-    for (const it of items) {
+    ]) {
       const box = document.createElement("div");
       box.className = "summary-item";
       const lbl = document.createElement("div");
@@ -586,16 +591,10 @@ function renderPreflightPreview(data: PreflightResponse): void {
       sum.appendChild(box);
     }
   }
-
-  // Render SVG safely via img data URI (no raw innerHTML SVG injection).
   const img = document.getElementById("scrubbed-svg-img") as HTMLImageElement | null;
-  if (img) {
-    img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(data.scrubbedPreview.scopeDiagramSvgScrubbed);
-  }
-
+  if (img) img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(data.scrubbedPreview.scopeDiagramSvgScrubbed);
   const countEl = document.getElementById("scrub-count");
   if (countEl) countEl.textContent = String(data.scrubbedPreview.customAnswersCount);
-
   const notes = document.getElementById("scrubbed-notes-list");
   if (notes) {
     notes.textContent = "";
@@ -626,27 +625,21 @@ async function handleSubmitCase(): Promise<void> {
     showAlert("引き継ぎファイルが読み込まれていません。");
     return;
   }
-
   const truth = (document.getElementById("chk-truth") as HTMLInputElement | null)?.checked;
   const nonWarranty = (document.getElementById("chk-nonwarranty") as HTMLInputElement | null)?.checked;
   const asyncFree = (document.getElementById("chk-async") as HTMLInputElement | null)?.checked;
-  if (!truth || !nonWarranty || !asyncFree) {
-    showAlert("提出前の確認事項（3項目すべて）にチェックを入れてください。");
+  const telemetry = (document.getElementById("chk-telemetry") as HTMLInputElement | null)?.checked;
+  if (!truth || !nonWarranty || !asyncFree || !telemetry) {
+    showAlert("提出前の確認事項（全4項目・匿名統計利用同意を含む）にチェックを入れてください。");
     return;
   }
-
   for (const reqSlot of ["ev_mfa", "ev_backup", "ev_endpoint"] as EvidenceSlotId[]) {
     const ev = evidenceMap.get(reqSlot);
     if (!ev) {
       showAlert("必須の黒塗り証跡画像3点（MFA・バックアップ・端末保護）をすべて登録してください。");
       return;
     }
-    if (ev.redaction_count < 1 && !ev.user_confirmed_no_pii) {
-      showAlert("各証跡画像で黒塗り処理を行うか、個人情報なし確認にチェックを入れてください。");
-      return;
-    }
   }
-
   if (!turnstileToken) {
     showAlert("ロボット検証（「私はロボットではありません」）を完了してください。");
     return;
@@ -664,44 +657,38 @@ async function handleSubmitCase(): Promise<void> {
     await recordConsentInVaultA(user);
     const idToken = await user.getIdToken();
 
-    // Generate blind_case_id & K_pickup strictly in browser (K_pickup NEVER sent to server)
     const blindCaseId = generateBlindCaseIdClient();
     const payloadObj = (loadedHandoff.payload ?? {}) as Record<string, unknown>;
     const comp = (payloadObj.company ?? {}) as Record<string, unknown>;
-    const identityEnvelopeData = {
-      org_name: String(comp.org_name ?? ""),
-      corporate_number: String(comp.corporate_number ?? ""),
-      hq_location: String(comp.hq_location ?? ""),
-      representative_title: String(comp.representative_title ?? ""),
-      representative_name: String(comp.representative_name ?? ""),
-      verified_email: String(user.email ?? "")
-    };
-    const { kPickupB64Url, envelope } = await encryptIdentityWithWebCrypto(identityEnvelopeData, blindCaseId);
-
-    const evidencesPayload = Array.from(evidenceMap.values()).map((ev) => ({
-      slot_id: ev.slot_id,
-      jpeg_b64: ev.jpeg_b64,
-      redaction_count: ev.redaction_count,
-      user_confirmed_no_pii: ev.user_confirmed_no_pii
-    }));
+    const { kPickupB64Url, envelope } = await encryptIdentityWithWebCrypto(
+      {
+        org_name: String(comp.org_name ?? ""),
+        corporate_number: String(comp.corporate_number ?? ""),
+        hq_location: String(comp.hq_location ?? ""),
+        representative_title: String(comp.representative_title ?? ""),
+        representative_name: String(comp.representative_name ?? ""),
+        scope_unit_label: String(comp.scope_unit_label ?? "a. 法人全体"),
+        verified_email: String(user.email ?? ""),
+        customAnswers: (payloadObj.customAnswers ?? {}) as Record<string, string>
+      },
+      blindCaseId
+    );
 
     const res = await fetch("/api/v1/cases/submit", {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${idToken}`
-      },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${idToken}` },
       body: JSON.stringify({
         turnstileToken,
         blindCaseId,
         clientWrappedIdentity: envelope,
-        consents: {
-          truthfulness: true,
-          nonWarranty: true,
-          asyncFreeTerms: true
-        },
+        consents: { truthfulness: true, nonWarranty: true, asyncFreeTerms: true, statisticalTelemetry: true },
         handoff: loadedHandoff,
-        evidences: evidencesPayload
+        evidences: Array.from(evidenceMap.values()).map((ev) => ({
+          slot_id: ev.slot_id,
+          jpeg_b64: ev.jpeg_b64,
+          redaction_count: ev.redaction_count,
+          user_confirmed_no_pii: ev.user_confirmed_no_pii
+        }))
       })
     });
 
@@ -711,7 +698,7 @@ async function handleSubmitCase(): Promise<void> {
       blindCaseId?: string;
       status?: string;
       expiresAt?: string;
-      deterministicAudit?: { score: number; mode: string };
+      deterministicAudit?: { score: number; lane?: string; flags?: string[] };
     };
 
     if (!res.ok || !data.ok || !data.blindCaseId) {
@@ -719,7 +706,8 @@ async function handleSubmitCase(): Promise<void> {
         window.turnstile.reset(turnstileWidgetId);
         turnstileToken = "";
       }
-      showAlert(data.message ?? "提出に失敗しました。入力内容をご確認の上もう一度お試しください。");
+      const flags = data.deterministicAudit?.flags?.length ? `（${data.deterministicAudit.flags.join(", ")}）` : "";
+      showAlert((data.message ?? "提出に失敗しました。") + flags);
       return;
     }
 
@@ -742,7 +730,7 @@ async function handleSubmitCase(): Promise<void> {
     const gotoEl = document.getElementById("btn-goto-pickup") as HTMLAnchorElement | null;
     if (caseIdEl) caseIdEl.textContent = data.blindCaseId;
     if (urlEl) urlEl.textContent = pickupUrl;
-    if (auditEl) auditEl.textContent = `${data.deterministicAudit?.score ?? 0} / 100 点（ステータス: ${data.status ?? ""}）`;
+    if (auditEl) auditEl.textContent = `${data.deterministicAudit?.score ?? 0} / 100 点（${data.deterministicAudit?.lane ?? data.status ?? ""}）`;
     if (gotoEl) gotoEl.href = `/pickup#${data.blindCaseId}.${kPickupB64Url}`;
 
     switchView("view-complete");
@@ -762,7 +750,8 @@ async function checkPickupStatus(caseIdRaw: string): Promise<void> {
     return;
   }
   const resultBox = document.getElementById("pickup-result");
-  if (!resultBox) return;
+  const actionArea = document.getElementById("pickup-action-area");
+  if (!resultBox || !actionArea) return;
 
   try {
     const res = await fetch(`/api/v1/pickup/${encodeURIComponent(caseId)}/status`);
@@ -777,19 +766,22 @@ async function checkPickupStatus(caseIdRaw: string): Promise<void> {
         evidence_count: number;
         deterministic_score: number;
         checks: Array<{ id: string; ok: boolean; detail: string }>;
+        rejection_reasons?: string[];
       };
     };
     if (!res.ok || !data.ok || !data.caseInfo) {
       resultBox.classList.add("hidden");
+      actionArea.classList.add("hidden");
       showAlert(data.message ?? "案件が見つかりませんでした。");
       return;
     }
 
     const statusLabels: Record<string, string> = {
-      QUEUED_HUMAN: "登録セキスペ最終確認待ち",
+      QUEUED_HUMAN: "登録セキスペ最終確認待ち（目安3〜7営業日）",
       QUEUED_AI: "一次確認処理待ち",
-      AUTO_REJECTED: "自動事前チェック差戻し（修正再提出）",
-      APPROVED_READY: "確認完了（受取準備OK）",
+      AUTO_REJECTED: "自動事前チェック差戻し",
+      REJECTED: "登録セキスペ差戻し（修正して再提出）",
+      APPROVED_READY: "確認完了（受取準備OK・受取時にサーバーから削除）",
       PURGED: "受取完了・データ削除済"
     };
 
@@ -800,17 +792,379 @@ async function checkPickupStatus(caseIdRaw: string): Promise<void> {
     const meta = document.createElement("p");
     meta.className = "helper";
     meta.textContent = `受付日: ${info.created_date_bucket} / 証跡枚数: ${info.evidence_count}枚 / 事前自動スコア: ${info.deterministic_score}点 / 保管期限: ${info.expires_at.slice(0, 10)}`;
+    resultBox.append(title, meta);
+
+    if (info.rejection_reasons?.length) {
+      const rTitle = document.createElement("strong");
+      rTitle.textContent = "差戻し理由：";
+      const rList = document.createElement("ul");
+      for (const reason of info.rejection_reasons) {
+        const li = document.createElement("li");
+        li.textContent = reason;
+        rList.appendChild(li);
+      }
+      resultBox.append(rTitle, rList);
+    }
+
     const list = document.createElement("ul");
     for (const c of info.checks) {
       const li = document.createElement("li");
       li.textContent = `${c.ok ? "✓" : "△"} ${c.detail}`;
       list.appendChild(li);
     }
-    resultBox.append(title, meta, list);
+    resultBox.appendChild(list);
     resultBox.classList.remove("hidden");
+
+    actionArea.textContent = "";
+    if (info.status === "APPROVED_READY") {
+      mountPickupTurnstile();
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn btn-primary btn-lg";
+      btn.textContent = "署名済 SCS-410AP.xlsx ＆ 検証JSON を受け取る（即時物理削除）";
+      btn.addEventListener("click", () => void redeemApprovedCase(caseId));
+      actionArea.appendChild(btn);
+      actionArea.classList.remove("hidden");
+    } else if (info.status === "REJECTED" || info.status === "AUTO_REJECTED") {
+      mountPickupTurnstile();
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn btn-outline";
+      btn.textContent = "差戻しを確認して法人ロックを解除（データ即時削除）";
+      btn.addEventListener("click", () => void ackRejectedCase(caseId));
+      actionArea.appendChild(btn);
+      actionArea.classList.remove("hidden");
+    } else {
+      actionArea.classList.add("hidden");
+    }
   } catch {
     showAlert("ステータス照会に失敗しました。");
   }
+}
+
+async function redeemApprovedCase(caseId: string): Promise<void> {
+  if (!pickupKeyFromHash) {
+    showAlert("受取URL（#CASE-XXXX.鍵）から開いてください。受取鍵がないため復号できません。");
+    return;
+  }
+  if (!pickupTurnstileToken) {
+    showAlert("ロボット検証を完了してください。");
+    return;
+  }
+  try {
+    const res = await fetch(`/api/v1/pickup/${encodeURIComponent(caseId)}/redeem`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ turnstileToken: pickupTurnstileToken, kPickupB64Url: pickupKeyFromHash })
+    });
+    const data = (await res.json()) as {
+      ok?: boolean;
+      message?: string;
+      filename?: string;
+      xlsxBase64?: string;
+      attestation?: Record<string, unknown>;
+    };
+    if (!res.ok || !data.ok || !data.xlsxBase64) {
+      if (window.turnstile && pickupTurnstileWidgetId) {
+        window.turnstile.reset(pickupTurnstileWidgetId);
+        pickupTurnstileToken = "";
+      }
+      showAlert(data.message ?? "受取処理に失敗しました。");
+      return;
+    }
+    triggerDownload(
+      base64ToBlob(data.xlsxBase64, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+      data.filename ?? "SCS-410AP_confirmed.xlsx"
+    );
+    if (data.attestation) {
+      triggerDownload(
+        new Blob([JSON.stringify(data.attestation, null, 2)], { type: "application/json" }),
+        `${caseId}.scs-attestation.json`
+      );
+    }
+    showAlert("確認済Excelと耐量子電子署名検証JSONをダウンロードし、サーバーから生データを完全削除しました。", "ok");
+    document.getElementById("pickup-action-area")?.classList.add("hidden");
+    document.getElementById("pickup-turnstile-wrap")?.classList.add("hidden");
+  } catch {
+    showAlert("受取通信中にエラーが発生しました。");
+  }
+}
+
+async function ackRejectedCase(caseId: string): Promise<void> {
+  if (!pickupKeyFromHash) {
+    showAlert("受取URL（#CASE-XXXX.鍵）から開いてください。");
+    return;
+  }
+  if (!pickupTurnstileToken) {
+    showAlert("ロボット検証を完了してください。");
+    return;
+  }
+  try {
+    const res = await fetch(`/api/v1/pickup/${encodeURIComponent(caseId)}/ack-reject`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ turnstileToken: pickupTurnstileToken, kPickupB64Url: pickupKeyFromHash })
+    });
+    const data = (await res.json()) as { ok?: boolean; message?: string };
+    if (!res.ok || !data.ok) {
+      showAlert(data.message ?? "ロック解除に失敗しました。");
+      return;
+    }
+    showAlert("サーバーデータを完全削除し、法人番号ロックを解除しました。修正後に再提出できます。", "ok");
+    document.getElementById("pickup-action-area")?.classList.add("hidden");
+    document.getElementById("pickup-turnstile-wrap")?.classList.add("hidden");
+  } catch {
+    showAlert("解除通信中にエラーが発生しました。");
+  }
+}
+
+// ===== Reviewer 30-Second Blind Cockpit =====
+async function initReviewerCockpit(): Promise<void> {
+  const user = auth.currentUser;
+  if (!user) return;
+  try {
+    const token = await user.getIdToken();
+    const res = await fetch("/api/v1/reviewer/me", { headers: { Authorization: `Bearer ${token}` } });
+    const data = (await res.json()) as { ok?: boolean; message?: string; reviewer?: { name: string; expertId: string } };
+    if (!res.ok || !data.ok || !data.reviewer) {
+      showAlert(data.message ?? "確認員権限がありません。");
+      return;
+    }
+    document.getElementById("reviewer-signin-gate")?.classList.add("hidden");
+    document.getElementById("reviewer-workspace")?.classList.remove("hidden");
+    const badge = document.getElementById("reviewer-badge");
+    if (badge) {
+      badge.textContent = `${data.reviewer.name} / ${data.reviewer.expertId}`;
+      badge.classList.remove("hidden");
+    }
+    await loadReviewerQueue();
+  } catch {
+    showAlert("確認員認証に失敗しました。");
+  }
+}
+
+async function loadReviewerQueue(): Promise<void> {
+  const user = auth.currentUser;
+  if (!user) return;
+  const token = await user.getIdToken();
+  const res = await fetch("/api/v1/reviewer/cases", { headers: { Authorization: `Bearer ${token}` } });
+  const data = (await res.json()) as { ok?: boolean; queue?: ReviewerQueueItem[] };
+  reviewerQueue = data.queue ?? [];
+  const cnt = document.getElementById("rev-queue-count");
+  if (cnt) cnt.textContent = `確認待ち ${reviewerQueue.length} 件`;
+
+  const list = document.getElementById("rev-queue-list");
+  if (!list) return;
+  list.textContent = "";
+  if (reviewerQueue.length === 0) {
+    const p = document.createElement("p");
+    p.className = "helper small";
+    p.style.padding = "12px";
+    p.textContent = "現在確認待ちの案件はありません。";
+    list.appendChild(p);
+    const pane = document.getElementById("rev-detail-pane");
+    if (pane) pane.textContent = "お疲れ様でした。キューは空です。";
+    return;
+  }
+  for (const item of reviewerQueue) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "queue-item" + (item.blind_case_id === activeReviewerCaseId ? " active" : "");
+    const lane = document.createElement("span");
+    lane.className = `lane-chip ${item.lane}`;
+    lane.textContent = item.lane === "FAST_TRACK" ? "FAST_TRACK (約1分)" : "FOCUSED (約2分)";
+    const cid = document.createElement("strong");
+    cid.style.fontSize = "12px";
+    cid.textContent = item.blind_case_id;
+    const sub = document.createElement("span");
+    sub.className = "helper small";
+    sub.textContent = `${item.created_date_bucket} / ${item.deterministic_score}点 / 画像${item.evidence_count}枚`;
+    btn.append(lane, cid, sub);
+    btn.addEventListener("click", () => void openReviewerCase(item.blind_case_id));
+    list.appendChild(btn);
+  }
+  if (!activeReviewerCaseId || !reviewerQueue.some((q) => q.blind_case_id === activeReviewerCaseId)) {
+    void openReviewerCase(reviewerQueue[0].blind_case_id);
+  }
+}
+
+async function openReviewerCase(blindCaseId: string): Promise<void> {
+  const user = auth.currentUser;
+  if (!user) return;
+  activeReviewerCaseId = blindCaseId;
+  const token = await user.getIdToken();
+  const res = await fetch(`/api/v1/reviewer/cases/${encodeURIComponent(blindCaseId)}`, {
+    headers: { Authorization: `Bearer ${token}` }
+  });
+  const data = (await res.json()) as {
+    ok?: boolean;
+    detail?: {
+      record: {
+        blind_case_id: string;
+        scrubbed_payload: {
+          scopeDiagramSvgScrubbed: string;
+          customAnswersScrubbed: Record<string, string>;
+        };
+        deterministic_audit: { score: number; lane: string; summaryLines?: string[]; flags: string[] };
+      };
+      evidences: Array<{ slot_id: string; jpeg_b64: string; byte_length: number; redaction_count: number }>;
+    };
+  };
+  const pane = document.getElementById("rev-detail-pane");
+  if (!pane || !data.ok || !data.detail) return;
+  pane.textContent = "";
+
+  const rec = data.detail.record;
+  const head = document.createElement("h3");
+  head.textContent = `${rec.blind_case_id}（スコア: ${rec.deterministic_audit.score}点 / ${rec.deterministic_audit.lane}）`;
+  pane.appendChild(head);
+
+  const ul = document.createElement("ul");
+  for (const line of rec.deterministic_audit.summaryLines ?? []) {
+    const li = document.createElement("li");
+    li.textContent = line;
+    ul.appendChild(li);
+  }
+  pane.appendChild(ul);
+
+  const evGrid = document.createElement("div");
+  evGrid.className = "rev-ev-grid";
+  for (const ev of data.detail.evidences) {
+    const card = document.createElement("div");
+    const lbl = document.createElement("div");
+    lbl.className = "summary-label";
+    lbl.textContent = `${ev.slot_id}（黒塗り${ev.redaction_count}箇所 / ${Math.round(ev.byte_length / 1024)}KB）`;
+    const img = document.createElement("img");
+    img.className = "rev-ev-img";
+    img.src = `data:image/jpeg;base64,${ev.jpeg_b64}`;
+    img.alt = ev.slot_id;
+    card.append(lbl, img);
+    evGrid.appendChild(card);
+  }
+  pane.appendChild(evGrid);
+
+  const svg = document.createElement("img");
+  svg.className = "svg-preview";
+  svg.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(rec.scrubbed_payload.scopeDiagramSvgScrubbed);
+  svg.alt = "匿名構成図";
+  pane.appendChild(svg);
+
+  const presetWrap = document.createElement("div");
+  presetWrap.className = "reject-presets";
+  for (const p of rejectionPresets) {
+    const lbl = document.createElement("label");
+    const chk = document.createElement("input");
+    chk.type = "checkbox";
+    chk.dataset.rejectCode = p.code;
+    lbl.append(chk, document.createTextNode(" " + p.label));
+    presetWrap.appendChild(lbl);
+  }
+  pane.appendChild(presetWrap);
+
+  const actions = document.createElement("div");
+  actions.className = "btn-row";
+  const btnApprove = document.createElement("button");
+  btnApprove.type = "button";
+  btnApprove.id = "btn-rev-approve";
+  btnApprove.className = "btn btn-primary";
+  btnApprove.textContent = "承認・耐量子署名する (A)";
+  btnApprove.addEventListener("click", () => void submitReviewerDecision(blindCaseId, "APPROVE"));
+
+  const btnReject = document.createElement("button");
+  btnReject.type = "button";
+  btnReject.id = "btn-rev-reject";
+  btnReject.className = "btn btn-danger";
+  btnReject.textContent = "選択理由で差戻し＋画像即削除 (R)";
+  btnReject.addEventListener("click", () => void submitReviewerDecision(blindCaseId, "REJECT"));
+
+  actions.append(btnApprove, btnReject);
+  pane.appendChild(actions);
+}
+
+async function submitReviewerDecision(blindCaseId: string, decision: "APPROVE" | "REJECT"): Promise<void> {
+  const user = auth.currentUser;
+  if (!user) return;
+  const token = await user.getIdToken();
+  const checkedCodes = Array.from(document.querySelectorAll<HTMLInputElement>("[data-reject-code]:checked"))
+    .map((el) => el.dataset.rejectCode ?? "")
+    .filter(Boolean);
+
+  const res = await fetch(`/api/v1/reviewer/cases/${encodeURIComponent(blindCaseId)}/decide`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ decision, rejectionCodes: checkedCodes })
+  });
+  const data = (await res.json()) as { ok?: boolean; message?: string };
+  if (!res.ok || !data.ok) {
+    showAlert(data.message ?? "判定の保存に失敗しました。");
+    return;
+  }
+  showAlert(decision === "APPROVE" ? "承認・ハイブリッド耐量子署名を記録しました。" : "差戻しを確定し証跡画像を即時削除しました。", "ok");
+  activeReviewerCaseId = "";
+  await loadReviewerQueue();
+}
+
+// ===== Public Signature Verifier =====
+async function runPublicVerify(): Promise<void> {
+  clearAlert();
+  const input = document.getElementById("verify-json-input") as HTMLTextAreaElement | null;
+  const out = document.getElementById("verify-result");
+  if (!input || !out) return;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(input.value);
+  } catch {
+    showAlert("JSONの形式が正しくありません。");
+    return;
+  }
+  const res = await fetch("/api/v1/crypto/verify", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ attestation: parsed })
+  });
+  const data = (await res.json()) as {
+    ok?: boolean;
+    verification?: {
+      valid: boolean;
+      ed25519Valid: boolean;
+      mlDsa65Valid: boolean;
+      manifestSha256Matches: boolean;
+      algorithm: string;
+      keyId: string;
+    };
+    manifest?: { blindCaseId?: string; confirmedDate?: string; reviewerName?: string; reviewerExpertId?: string; sheetsSha256?: string };
+  };
+  if (!res.ok || !data.verification) {
+    showAlert("署名検証APIの呼び出しに失敗しました。");
+    return;
+  }
+  const v = data.verification;
+  out.textContent = "";
+  const title = document.createElement("h3");
+  title.textContent = v.valid ? "✅ 耐量子ハイブリッド二重署名：有効（改ざんなし）" : "❌ 検証失敗：改ざんまたは鍵不一致";
+  const grid = document.createElement("div");
+  grid.className = "verify-grid";
+  for (const [k, val] of [
+    ["Ed25519 署名", v.ed25519Valid ? "✓ 有効" : "✗ 無効"],
+    ["ML-DSA-65 (FIPS 204)", v.mlDsa65Valid ? "✓ 有効" : "✗ 無効"],
+    ["Manifest SHA-256", v.manifestSha256Matches ? "✓ 一致" : "✗ 不一致"],
+    ["公開鍵ID", v.keyId || "-"]
+  ]) {
+    const b = document.createElement("div");
+    b.className = "summary-item";
+    b.innerHTML = `<div class="summary-label"></div><div class="summary-value"></div>`;
+    b.children[0].textContent = k;
+    b.children[1].textContent = val;
+    grid.appendChild(b);
+  }
+  out.append(title, grid);
+  if (data.manifest) {
+    const p = document.createElement("p");
+    p.className = "helper small";
+    p.textContent = `案件ID: ${data.manifest.blindCaseId ?? ""} / 確認日: ${data.manifest.confirmedDate ?? ""} / 確認者: ${data.manifest.reviewerName ?? ""}（${data.manifest.reviewerExpertId ?? ""}）`;
+    out.appendChild(p);
+  }
+  out.classList.remove("hidden");
 }
 
 function initRouteFromLocation(): void {
@@ -829,6 +1183,11 @@ function initRouteFromLocation(): void {
       }
       if (caseId) void checkPickupStatus(caseId);
     }
+  } else if (path === "/reviewer") {
+    switchView("view-reviewer");
+    if (auth.currentUser) void initReviewerCockpit();
+  } else if (path === "/verify") {
+    switchView("view-verify");
   } else {
     switchView(loadedHandoff ? "view-apply" : "view-gate");
   }
@@ -836,19 +1195,14 @@ function initRouteFromLocation(): void {
 
 function bindEvents(): void {
   document.getElementById("btn-header-signin")?.addEventListener("click", () => void performGoogleSignIn());
+  document.getElementById("btn-reviewer-signin")?.addEventListener("click", () => void performGoogleSignIn());
   document.getElementById("btn-header-signout")?.addEventListener("click", () => void signOut(auth));
 
   const dropzone = document.getElementById("dropzone");
   const fileInput = document.getElementById("handoff-file-input") as HTMLInputElement | null;
-  document.getElementById("btn-select-handoff")?.addEventListener("click", (e) => {
-    e.stopPropagation();
-    fileInput?.click();
-  });
+  document.getElementById("btn-select-handoff")?.addEventListener("click", (e) => { e.stopPropagation(); fileInput?.click(); });
   dropzone?.addEventListener("click", () => fileInput?.click());
-  dropzone?.addEventListener("dragover", (e) => {
-    e.preventDefault();
-    dropzone.classList.add("dragover");
-  });
+  dropzone?.addEventListener("dragover", (e) => { e.preventDefault(); dropzone.classList.add("dragover"); });
   dropzone?.addEventListener("dragleave", () => dropzone.classList.remove("dragover"));
   dropzone?.addEventListener("drop", (e) => {
     e.preventDefault();
@@ -870,15 +1224,8 @@ function bindEvents(): void {
   });
 
   document.getElementById("btn-submit-case")?.addEventListener("click", () => void handleSubmitCase());
-
   document.getElementById("btn-download-receipt")?.addEventListener("click", () => {
-    if (!lastReceiptText) return;
-    const blob = new Blob([lastReceiptText], { type: "text/plain;charset=utf-8" });
-    const a = document.createElement("a");
-    a.href = URL.createObjectURL(blob);
-    a.download = "SCS_受取控え.txt";
-    a.click();
-    URL.revokeObjectURL(a.href);
+    if (lastReceiptText) triggerDownload(new Blob([lastReceiptText], { type: "text/plain;charset=utf-8" }), "SCS_受取控え.txt");
   });
   document.getElementById("btn-copy-receipt-url")?.addEventListener("click", async () => {
     if (!lastReceiptUrl) return;
@@ -891,16 +1238,39 @@ function bindEvents(): void {
     if (input) void checkPickupStatus(input.value);
   });
 
+  document.getElementById("btn-rev-refresh")?.addEventListener("click", () => void loadReviewerQueue());
+
+  const vInput = document.getElementById("verify-file-input") as HTMLInputElement | null;
+  document.getElementById("btn-verify-file")?.addEventListener("click", () => vInput?.click());
+  vInput?.addEventListener("change", async () => {
+    const f = vInput.files?.[0];
+    if (!f) return;
+    const area = document.getElementById("verify-json-input") as HTMLTextAreaElement | null;
+    if (area) area.value = await f.text();
+    vInput.value = "";
+  });
+  document.getElementById("btn-run-verify")?.addEventListener("click", () => void runPublicVerify());
+
+  // Reviewer keyboard shortcuts (A: approve, R: reject, J/K: next/prev)
+  document.addEventListener("keydown", (e) => {
+    if (window.location.pathname !== "/reviewer" || !activeReviewerCaseId) return;
+    const tag = (e.target as HTMLElement)?.tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA") return;
+    const key = e.key.toLowerCase();
+    if (key === "a") void submitReviewerDecision(activeReviewerCaseId, "APPROVE");
+    else if (key === "r") void submitReviewerDecision(activeReviewerCaseId, "REJECT");
+    else if (key === "j" || key === "k") {
+      const idx = reviewerQueue.findIndex((q) => q.blind_case_id === activeReviewerCaseId);
+      if (idx === -1) return;
+      const nextIdx = key === "j" ? Math.min(reviewerQueue.length - 1, idx + 1) : Math.max(0, idx - 1);
+      if (nextIdx !== idx) void openReviewerCase(reviewerQueue[nextIdx].blind_case_id);
+    }
+  });
+
   bindRedactionCanvasEvents();
 }
 
-// Keep unused-var guard clean
-void pickupKeyFromHash;
-
-onAuthStateChanged(auth, (user) => {
-  updateAuthUI(user);
-});
-
+onAuthStateChanged(auth, (user) => updateAuthUI(user));
 void loadPublicConfig();
 bindEvents();
 initRouteFromLocation();

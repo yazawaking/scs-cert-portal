@@ -1,11 +1,11 @@
 import fs from "node:fs";
 import http, { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
-import { initializeApp as initAdminApp, getApps } from "firebase-admin/app";
+import { getApps, initializeApp as initAdminApp } from "firebase-admin/app";
 import { getAuth as getAdminAuth } from "firebase-admin/auth";
 import { logSafeEvent } from "./domain/logger";
 import { TURNSTILE_TEST_SECRET_KEY, TURNSTILE_TEST_SITE_KEY } from "./domain/turnstile";
-import { FirestoreVaultARepo, FirestoreVaultBRepo } from "./repositories/firestoreSplit";
+import { FirestoreVaultARepo, FirestoreVaultBRepo, FirestoreVaultCRepo } from "./repositories/firestoreSplit";
 import { AppDependencies, createApiHandler } from "./routes/api";
 
 const MIME_TYPES: Record<string, string> = {
@@ -30,6 +30,8 @@ const CSP_HEADER = [
   "frame-ancestors 'none'",
   "base-uri 'none'"
 ].join("; ");
+
+const SPA_ROUTES = new Set(["/", "/apply", "/pickup", "/reviewer", "/verify"]);
 
 export function applySecurityHeaders(res: ServerResponse): void {
   res.setHeader("Strict-Transport-Security", "max-age=63072000; includeSubDomains; preload");
@@ -58,8 +60,7 @@ export function createAppServer(deps: AppDependencies, publicDir: string): http.
       return;
     }
 
-    // SPA routes serve index.html
-    let relPath = pathname === "/" || pathname === "/apply" || pathname === "/pickup" ? "index.html" : pathname.replace(/^\/+/, "");
+    const relPath = SPA_ROUTES.has(pathname) ? "index.html" : pathname.replace(/^\/+/, "");
     const targetPath = path.resolve(resolvedPublic, relPath);
     if (!targetPath.startsWith(resolvedPublic + path.sep) && targetPath !== resolvedPublic) {
       res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
@@ -121,6 +122,7 @@ function start(): void {
 
   const vaultA = new FirestoreVaultARepo(adminApp, String(firebaseConfig.firestoreDatabaseId ?? "scs-vault-a-identity"));
   const vaultB = new FirestoreVaultBRepo(adminApp, "scs-vault-b-blind");
+  const vaultC = new FirestoreVaultCRepo(adminApp, "scs-vault-c-telemetry");
 
   const customSiteKey = process.env.TURNSTILE_SITE_KEY?.trim();
   const customSecretKey = process.env.TURNSTILE_SECRET_KEY?.trim();
@@ -130,6 +132,7 @@ function start(): void {
     {
       identityRepo: vaultA,
       blindRepo: vaultB,
+      telemetryRepo: vaultC,
       turnstileStore: vaultB,
       turnstileSiteKey: useProdTurnstile ? String(customSiteKey) : TURNSTILE_TEST_SITE_KEY,
       turnstileSecretKey: useProdTurnstile ? String(customSecretKey) : TURNSTILE_TEST_SECRET_KEY,
@@ -150,7 +153,7 @@ function start(): void {
   const port = Number(process.env.PORT ?? 8080);
   const host = process.env.K_SERVICE ? "0.0.0.0" : "127.0.0.1";
   server.listen(port, host, () => {
-    logSafeEvent({ event: "server_started", mode: useProdTurnstile ? "turnstile_prod" : "turnstile_test" });
+    logSafeEvent({ event: "server_started", mode: "v2.1_3tier_pqc" });
     process.stdout.write(`Listening on http://localhost:${port}\n`);
   });
 }

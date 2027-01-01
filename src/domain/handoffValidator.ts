@@ -198,6 +198,7 @@ export interface ValidatedHandoffResult {
   applicableCount: number;
   clearedCount: number;
   naCount: number;
+  naCriteriaIds: string[];
   missingCriteria: string[];
   ruleDictionaryVersion: string;
 }
@@ -247,11 +248,13 @@ export function validateHandoffPackage(
   let applicableCount = 0;
   let clearedCount = 0;
   let naCount = 0;
+  const naCriteriaIds: string[] = [];
   const missingCriteria: string[] = [];
 
   for (const cid of allRuleIds) {
     if (isCriterionNaForEnv(payload.env, cid)) {
       naCount += 1;
+      naCriteriaIds.push(cid);
       continue;
     }
     applicableCount += 1;
@@ -296,6 +299,7 @@ export function validateHandoffPackage(
     applicableCount,
     clearedCount,
     naCount,
+    naCriteriaIds,
     missingCriteria,
     ruleDictionaryVersion: RULE_DICTIONARY_VERSION
   };

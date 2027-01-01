@@ -8,6 +8,7 @@ import {
   verifyDomainHasMx
 } from "../domain/corpAndEmail";
 import {
+  CircuitBreakerPreScorer,
   DeterministicZeroCostPreScorer,
   EvidenceAuditSummary,
   PreScorerPort
@@ -17,21 +18,36 @@ import {
   parseJsonRejectingPollution,
   validateHandoffPackage
 } from "../domain/handoffValidator";
+import {
+  HybridSignedManifest,
+  signCanonicalManifest,
+  toPublicKeyBundle,
+  verifyHybridAttestation
+} from "../domain/hybridPqcSigner";
 import { sanitizeJpegBuffer } from "../domain/jpegSanitizer";
 import { logSafeEvent } from "../domain/logger";
-import { isValidBlindCaseId, validateWrappedEnvelope } from "../domain/pickupCrypto";
+import {
+  decryptIdentityWithPickupKey,
+  isValidBlindCaseId,
+  validateWrappedEnvelope
+} from "../domain/pickupCrypto";
 import { scrubPayloadForBlindVault, ScrubOptions } from "../domain/scrubber";
+import { buildAnonymousTelemetryEvent, REJECTION_REASON_PRESETS } from "../domain/telemetryExtractor";
 import {
   TurnstileHttpFetcher,
   TurnstileStore,
   verifyAndConsumeTurnstile
 } from "../domain/turnstile";
+import { buildSignedOfficialXlsxInRam } from "../domain/xlsxSigner";
 import {
   BlindEvidenceDoc,
   BlindEvidenceMeta,
   BlindVaultRepository,
   EvidenceSlotId,
-  IdentityVaultRepository
+  IdentityVaultRepository,
+  ReviewerApprovalManifest,
+  ReviewerProfile,
+  TelemetryVaultRepository
 } from "../repositories/types";
 
 export interface VerifiedAuthIdentity {
@@ -45,6 +61,7 @@ export type AuthTokenVerifier = (idToken: string) => Promise<VerifiedAuthIdentit
 export interface AppDependencies {
   identityRepo: IdentityVaultRepository;
   blindRepo: BlindVaultRepository;
+  telemetryRepo: TelemetryVaultRepository;
   turnstileStore: TurnstileStore;
   turnstileSiteKey: string;
   turnstileSecretKey: string;
@@ -61,6 +78,7 @@ export interface AppDependencies {
 
 const MAX_PREFLIGHT_BYTES = 512 * 1024;
 const MAX_SUBMIT_BYTES = 2 * 1024 * 1024;
+const MAX_SMALL_JSON_BYTES = 128 * 1024;
 const ALLOWED_SLOTS = new Set<EvidenceSlotId>(["ev_mfa", "ev_backup", "ev_endpoint", "ev_router"]);
 const REQUIRED_SLOTS: ReadonlyArray<EvidenceSlotId> = ["ev_mfa", "ev_backup", "ev_endpoint"];
 
@@ -82,7 +100,6 @@ export class SlidingRateLimiter {
 function getClientIpKey(req: IncomingMessage): string {
   const xff = req.headers["x-forwarded-for"];
   const raw = typeof xff === "string" ? xff.split(",")[0].trim() : req.socket.remoteAddress ?? "unknown";
-  // Hash IP in memory so raw client IPs are not stored unnecessarily.
   return crypto.createHash("sha256").update(raw).digest("hex").slice(0, 16);
 }
 
@@ -113,9 +130,9 @@ function sendJson(res: ServerResponse, statusCode: number, body: unknown): void 
   res.end(payload);
 }
 
-function parseSubmitJsonSafely(rawText: string): Record<string, unknown> {
-  if (rawText.length > MAX_SUBMIT_BYTES) {
-    throw new DomainHttpError(413, "PAYLOAD_TOO_LARGE", "リクエストサイズが上限（2MB）を超えています。");
+function parseJsonObjectSafely(rawText: string, maxBytes: number): Record<string, unknown> {
+  if (rawText.length > maxBytes) {
+    throw new DomainHttpError(413, "PAYLOAD_TOO_LARGE", "リクエストサイズが上限を超えています。");
   }
   try {
     const parsed = JSON.parse(rawText, (key, value) => {
@@ -137,7 +154,7 @@ function parseSubmitJsonSafely(rawText: string): Record<string, unknown> {
 function extractBearerToken(req: IncomingMessage): string {
   const authHeader = req.headers.authorization;
   if (typeof authHeader !== "string" || !authHeader.startsWith("Bearer ")) {
-    throw new DomainHttpError(401, "AUTH_REQUIRED", "法人確認のためGoogleアカウントでのサインインが必要です。");
+    throw new DomainHttpError(401, "AUTH_REQUIRED", "Googleアカウントでのサインインが必要です。");
   }
   const token = authHeader.slice(7).trim();
   if (token.length < 10) {
@@ -146,10 +163,57 @@ function extractBearerToken(req: IncomingMessage): string {
   return token;
 }
 
+function decodePickupKey(kPickupB64Url: unknown): Buffer {
+  if (typeof kPickupB64Url !== "string" || kPickupB64Url.trim().length < 40) {
+    throw new DomainHttpError(400, "INVALID_PICKUP_KEY", "受取鍵（K_pickup）の形式が不正です。");
+  }
+  const normalized = kPickupB64Url.trim().replace(/-/g, "+").replace(/_/g, "/");
+  const buf = Buffer.from(normalized, "base64");
+  if (buf.length !== 32) {
+    throw new DomainHttpError(400, "INVALID_PICKUP_KEY", "受取鍵（K_pickup）は32バイトである必要があります。");
+  }
+  return buf;
+}
+
 export function createApiHandler(deps: AppDependencies) {
   const limiter = new SlidingRateLimiter();
-  const preScorer: PreScorerPort = deps.preScorer ?? new DeterministicZeroCostPreScorer();
+  const stage1 = new DeterministicZeroCostPreScorer();
+  const preScorer: PreScorerPort =
+    deps.preScorer ??
+    new CircuitBreakerPreScorer({
+      stage1,
+      quotaStore: deps.identityRepo,
+      maxCallsPerMonth: 1000
+    });
   const getNow = deps.now ?? (() => new Date());
+
+  async function resolveTurnstileRuntime() {
+    const dbCfg = await deps.identityRepo.getTurnstileRuntimeConfig().catch(() => null);
+    if (dbCfg) return dbCfg;
+    return {
+      siteKey: deps.turnstileSiteKey,
+      secretKey: deps.turnstileSecretKey,
+      isTestKey: deps.turnstileIsTestKey
+    };
+  }
+
+  async function authenticateReviewer(req: IncomingMessage): Promise<ReviewerProfile> {
+    const bearer = extractBearerToken(req);
+    let user: VerifiedAuthIdentity;
+    try {
+      user = await deps.verifyIdToken(bearer);
+    } catch {
+      throw new DomainHttpError(401, "INVALID_AUTH_TOKEN", "認証トークンの検証に失敗しました。");
+    }
+    if (!user || !user.uid || !user.email || user.emailVerified !== true) {
+      throw new DomainHttpError(401, "EMAIL_NOT_VERIFIED", "確認済みのGoogleアカウントでサインインしてください。");
+    }
+    const profile = await deps.identityRepo.getReviewerProfileIfAllowed(user.email);
+    if (!profile) {
+      throw new DomainHttpError(403, "REVIEWER_FORBIDDEN", "登録セキスペ確認員リストに登録されていないアカウントです。");
+    }
+    return profile;
+  }
 
   return async function handleApiRequest(req: IncomingMessage, res: ServerResponse, pathname: string): Promise<boolean> {
     if (!pathname.startsWith("/api/v1/")) return false;
@@ -163,21 +227,62 @@ export function createApiHandler(deps: AppDependencies) {
       if (method === "GET" && pathname === "/api/v1/health") {
         sendJson(res, 200, {
           status: "ok",
-          version: "0.1.0-phase2a",
-          scorerMode: "MODE_0_DETERMINISTIC_ZERO_COST"
+          version: "0.2.0-v2.1",
+          scorerMode: "MODE_0_DETERMINISTIC_ZERO_COST",
+          signatureAlgorithm: "HYBRID-ED25519-ML-DSA-65"
         });
         return true;
       }
 
       // GET /api/v1/config (strictly public config only, zero secrets)
       if (method === "GET" && pathname === "/api/v1/config") {
+        const ts = await resolveTurnstileRuntime();
         sendJson(res, 200, {
           firebase: deps.publicFirebaseConfig,
-          turnstileSiteKey: deps.turnstileSiteKey,
-          turnstileIsTestKey: deps.turnstileIsTestKey,
+          turnstileSiteKey: ts.siteKey,
+          turnstileIsTestKey: ts.isTestKey,
           scorerMode: "MODE_0_DETERMINISTIC_ZERO_COST",
-          product1Url: "https://yazawaking.github.io/scs-commons/"
+          signatureAlgorithm: "HYBRID-ED25519-ML-DSA-65",
+          product1Url: "https://yazawaking.github.io/scs-commons/",
+          rejectionPresets: REJECTION_REASON_PRESETS
         });
+        return true;
+      }
+
+      // GET /api/v1/crypto/public-keys (public PQC + Ed25519 key bundle)
+      if (method === "GET" && pathname === "/api/v1/crypto/public-keys") {
+        const keys = await deps.identityRepo.getOrCreateHybridSigningKeys();
+        sendJson(res, 200, {
+          ok: true,
+          publicKey: toPublicKeyBundle(keys),
+          verifyGuide: "Verify BOTH Ed25519 and ML-DSA-65 (NIST FIPS 204) signatures over canonical sorted-key JSON manifest."
+        });
+        return true;
+      }
+
+      // POST /api/v1/crypto/verify
+      if (method === "POST" && pathname === "/api/v1/crypto/verify") {
+        if (!limiter.checkAndRecord(`verify:${ipKey}`, 20, 60_000, now.getTime())) {
+          throw new DomainHttpError(429, "RATE_LIMITED", "検証リクエスト上限に達しました。1分後に再度お試しください。");
+        }
+        const raw = await readBodyWithLimit(req, MAX_SMALL_JSON_BYTES);
+        const body = parseJsonObjectSafely(raw, MAX_SMALL_JSON_BYTES);
+        const target = (body.attestation ?? body) as HybridSignedManifest<Record<string, unknown>>;
+        const keys = await deps.identityRepo.getOrCreateHybridSigningKeys();
+        const result = verifyHybridAttestation(target, toPublicKeyBundle(keys));
+        logSafeEvent({ event: "crypto_verify", method, route: pathname, statusCode: 200, code: result.valid ? "VALID" : "INVALID" });
+        sendJson(res, 200, {
+          ok: true,
+          verification: result,
+          manifest: result.valid ? target.manifest : undefined
+        });
+        return true;
+      }
+
+      // GET /api/v1/telemetry/summary (k-anonymized Vault C summary, k >= 10)
+      if (method === "GET" && pathname === "/api/v1/telemetry/summary") {
+        const summary = await deps.telemetryRepo.getTelemetrySummary();
+        sendJson(res, 200, { ok: true, summary });
         return true;
       }
 
@@ -233,7 +338,6 @@ export function createApiHandler(deps: AppDependencies) {
           throw new DomainHttpError(429, "RATE_LIMITED", "短時間のリクエスト上限に達しました。1分後に再度お試しください。");
         }
 
-        // Gate 1a: Verify Firebase ID Token signature and email_verified
         const bearer = extractBearerToken(req);
         let authUser: VerifiedAuthIdentity;
         try {
@@ -245,7 +349,6 @@ export function createApiHandler(deps: AppDependencies) {
           throw new DomainHttpError(401, "EMAIL_NOT_VERIFIED", "確認済みのメールアドレスでサインインしてください。");
         }
 
-        // Gate 1b: Block free / disposable email domains & verify DNS MX
         const authEmail = authUser.email.trim().toLowerCase();
         const authDomain = extractEmailDomain(authEmail);
         if (!authDomain) {
@@ -264,23 +367,28 @@ export function createApiHandler(deps: AppDependencies) {
         }
 
         const rawBody = await readBodyWithLimit(req, MAX_SUBMIT_BYTES);
-        const body = parseSubmitJsonSafely(rawBody);
+        const body = parseJsonObjectSafely(rawBody, MAX_SUBMIT_BYTES);
 
-        // Gate 0: Cloudflare Turnstile verification & single-use replay rejection
+        const ts = await resolveTurnstileRuntime();
         await verifyAndConsumeTurnstile(body.turnstileToken, "submit_case", undefined, {
-          secretKey: deps.turnstileSecretKey,
-          isTestKey: deps.turnstileIsTestKey,
+          secretKey: ts.secretKey,
+          isTestKey: ts.isTestKey,
           store: deps.turnstileStore,
           fetcher: deps.turnstileFetcher
         });
 
-        // Consents check
+        // 4 mandatory consents including k-anonymized statistical telemetry agreement
         const consents = body.consents as Record<string, unknown> | undefined;
-        if (!consents || consents.truthfulness !== true || consents.nonWarranty !== true || consents.asyncFreeTerms !== true) {
-          throw new DomainHttpError(400, "CONSENT_REQUIRED", "提出前の確認事項（3項目すべて）への同意が必要です。");
+        if (
+          !consents ||
+          consents.truthfulness !== true ||
+          consents.nonWarranty !== true ||
+          consents.asyncFreeTerms !== true ||
+          consents.statisticalTelemetry !== true
+        ) {
+          throw new DomainHttpError(400, "CONSENT_REQUIRED", "提出前の確認事項（全4項目・匿名統計利用同意を含む）への同意が必要です。");
         }
 
-        // Re-validate .scs-handoff.json package strictly on server
         const validated = validateHandoffPackage(body.handoff, now);
         const company = validated.pkg.payload.company;
         const corpDomain = extractEmailDomain(company.dept_email);
@@ -292,14 +400,12 @@ export function createApiHandler(deps: AppDependencies) {
           );
         }
 
-        // Validate client-generated blind_case_id & K_pickup envelope
         if (!isValidBlindCaseId(body.blindCaseId)) {
           throw new DomainHttpError(400, "INVALID_BLIND_CASE_ID", "案件識別子の形式が不正です。");
         }
         const blindCaseId = body.blindCaseId;
         const wrappedIdentity = validateWrappedEnvelope(body.clientWrappedIdentity, blindCaseId);
 
-        // Pass 4 & Pass 5: Validate and binary-sanitize evidence JPEGs
         if (!Array.isArray(body.evidences) || body.evidences.length < 3 || body.evidences.length > 4) {
           throw new DomainHttpError(400, "INVALID_EVIDENCE_COUNT", "必須証跡画像3枚（＋任意1枚）を添付してください。");
         }
@@ -362,7 +468,8 @@ export function createApiHandler(deps: AppDependencies) {
             height: sanitized.height,
             redaction_count: Math.max(0, Math.trunc(redactionCount)),
             user_confirmed_no_pii: userConfirmedNoPii,
-            stripped_segments: sanitized.strippedSegments
+            stripped_segments: sanitized.strippedSegments,
+            sha256: sanitized.sha256
           });
         }
 
@@ -372,22 +479,53 @@ export function createApiHandler(deps: AppDependencies) {
           }
         }
 
-        // 6-pass PII/org scrubber + fail-closed Pass 6 residual check (BEFORE touching either DB)
+        // 6-pass PII/org scrubber + Pass 6 residual assertion BEFORE touching DBs
         const scrubbedPayload = scrubPayloadForBlindVault(validated.pkg.payload, authEmail, deps.testScrubOptions);
 
-        // Mode 0 zero-cost deterministic pre-scoring
+        // Stage 1 deep linter (+ optional Stage 2 ZDR AI under monthly circuit breaker)
         const auditReport = await preScorer.score(scrubbedPayload, evidenceAudits, {
           applicableCount: validated.applicableCount,
           clearedCount: validated.clearedCount,
-          naCount: validated.naCount
+          naCount: validated.naCount,
+          monthBucket: now.toISOString().slice(0, 7)
         });
 
-        // Compute HMAC org_hash for Vault A ONLY (never enters Vault B)
+        // If Stage 1 rejects (duplicate image hash / tiny image / boilerplate), reject cleanly
+        // without locking Vault A or wasting Vault B storage, and record anonymous Vault C telemetry.
+        if (auditReport.status === "AUTO_REJECTED") {
+          await deps.telemetryRepo
+            .recordTelemetry(
+              buildAnonymousTelemetryEvent({
+                now,
+                coarseProfile: scrubbedPayload.coarseProfile,
+                env: scrubbedPayload.env,
+                applicableCount: validated.applicableCount,
+                naCriteriaIds: validated.naCriteriaIds,
+                stage1Flags: auditReport.flags,
+                outcome: "AUTO_REJECTED"
+              })
+            )
+            .catch(() => undefined);
+          logSafeEvent({
+            event: "stage1_auto_rejected",
+            method,
+            route: pathname,
+            statusCode: 422,
+            code: auditReport.flags[0] ?? "STAGE1_REJECTED"
+          });
+          sendJson(res, 422, {
+            ok: false,
+            code: "STAGE1_LINTER_REJECTED",
+            message: "自動事前チェックで不備が見つかりました。内容を修正のうえ再提出してください。",
+            deterministicAudit: auditReport
+          });
+          return true;
+        }
+
         const pepper = await deps.identityRepo.getOrCreateCorpPepper();
         const corpDigits = normalizeCorporateNumber(company.corporate_number);
         const orgHash = crypto.createHmac("sha256", pepper).update(corpDigits, "utf8").digest("hex");
 
-        // Vault A: acquire simultaneous-case lock & enforce 24h cap (ZERO blind_case_id!)
         const rollback = await deps.identityRepo.checkAndAcquireOrgLock({
           org_hash: orgHash,
           corporate_number: corpDigits,
@@ -400,7 +538,6 @@ export function createApiHandler(deps: AppDependencies) {
           now
         });
 
-        // Vault B: store anonymous case & stripped evidence JPEGs (ZERO identity fields!)
         const createdDateBucket = now.toISOString().slice(0, 10);
         try {
           await deps.blindRepo.saveBlindCase(
@@ -410,6 +547,8 @@ export function createApiHandler(deps: AppDependencies) {
               expires_at: expiresAt,
               status: auditReport.status,
               rule_dictionary_version: validated.ruleDictionaryVersion,
+              applicable_count: validated.applicableCount,
+              na_criteria_ids: validated.naCriteriaIds,
               scrubbed_payload: scrubbedPayload,
               redacted_images: evidenceMetas,
               client_wrapped_identity: wrappedIdentity,
@@ -435,11 +574,13 @@ export function createApiHandler(deps: AppDependencies) {
           ok: true,
           blindCaseId,
           status: auditReport.status,
+          lane: auditReport.lane,
           createdDateBucket,
           expiresAt,
           deterministicAudit: {
             mode: auditReport.mode,
             score: auditReport.score,
+            lane: auditReport.lane,
             checks: auditReport.checks,
             flags: auditReport.flags
           }
@@ -447,7 +588,103 @@ export function createApiHandler(deps: AppDependencies) {
         return true;
       }
 
-      // GET /api/v1/pickup/:blindCaseId/status
+      // ===== Reviewer 30-Second Blind Cockpit API (Vault A corporate identities NEVER accessed) =====
+      if (method === "GET" && pathname === "/api/v1/reviewer/me") {
+        const reviewer = await authenticateReviewer(req);
+        sendJson(res, 200, { ok: true, reviewer });
+        return true;
+      }
+
+      if (method === "GET" && pathname === "/api/v1/reviewer/cases") {
+        await authenticateReviewer(req);
+        const queue = await deps.blindRepo.listReviewerQueue();
+        sendJson(res, 200, { ok: true, queue });
+        return true;
+      }
+
+      const revCaseMatch = pathname.match(/^\/api\/v1\/reviewer\/cases\/([^/]+)$/);
+      if (method === "GET" && revCaseMatch) {
+        await authenticateReviewer(req);
+        const blindCaseId = revCaseMatch[1];
+        if (!isValidBlindCaseId(blindCaseId)) {
+          throw new DomainHttpError(400, "INVALID_BLIND_CASE_ID", "案件番号の形式が不正です。");
+        }
+        const detail = await deps.blindRepo.getBlindCaseForReviewer(blindCaseId);
+        if (!detail) {
+          throw new DomainHttpError(404, "CASE_NOT_FOUND", "案件が見つかりません。");
+        }
+        sendJson(res, 200, { ok: true, detail });
+        return true;
+      }
+
+      const revDecideMatch = pathname.match(/^\/api\/v1\/reviewer\/cases\/([^/]+)\/decide$/);
+      if (method === "POST" && revDecideMatch) {
+        const reviewer = await authenticateReviewer(req);
+        const blindCaseId = revDecideMatch[1];
+        if (!isValidBlindCaseId(blindCaseId)) {
+          throw new DomainHttpError(400, "INVALID_BLIND_CASE_ID", "案件番号の形式が不正です。");
+        }
+        const rec = await deps.blindRepo.getBlindCaseRecord(blindCaseId);
+        if (!rec) {
+          throw new DomainHttpError(404, "CASE_NOT_FOUND", "案件が見つかりません。");
+        }
+        if (rec.status !== "QUEUED_HUMAN") {
+          throw new DomainHttpError(409, "INVALID_CASE_STATE", "この案件はすでに判定済みです。");
+        }
+
+        const raw = await readBodyWithLimit(req, MAX_SMALL_JSON_BYTES);
+        const body = parseJsonObjectSafely(raw, MAX_SMALL_JSON_BYTES);
+        const decision = String(body.decision ?? "").toUpperCase();
+
+        if (decision === "APPROVE") {
+          const keys = await deps.identityRepo.getOrCreateHybridSigningKeys();
+          const scrubbedSha = crypto
+            .createHash("sha256")
+            .update(JSON.stringify(rec.scrubbed_payload), "utf8")
+            .digest("hex");
+          const confirmedDate = now.toISOString().slice(0, 10);
+          const approvalManifest: ReviewerApprovalManifest = {
+            blindCaseId,
+            decision: "APPROVE",
+            confirmedDate,
+            reviewerName: reviewer.name,
+            reviewerExpertId: reviewer.expertId,
+            ruleDictionaryVersion: rec.rule_dictionary_version,
+            scrubbedPayloadSha256: scrubbedSha
+          };
+          const signedApproval = signCanonicalManifest(approvalManifest, keys);
+          await deps.blindRepo.saveReviewerDecision(blindCaseId, {
+            status: "APPROVED_READY",
+            reviewer_approval: signedApproval
+          });
+          logSafeEvent({ event: "reviewer_decision", method, route: "/api/v1/reviewer/cases/:id/decide", statusCode: 200, code: "APPROVE" });
+          sendJson(res, 200, { ok: true, status: "APPROVED_READY", confirmedDate });
+          return true;
+        }
+
+        if (decision === "REJECT") {
+          const rawCodes = Array.isArray(body.rejectionCodes) ? body.rejectionCodes.map((x) => String(x)) : [];
+          const presetMap = new Map(REJECTION_REASON_PRESETS.map((p) => [p.code, p.label]));
+          const validCodes = rawCodes.filter((c) => presetMap.has(c));
+          const reasons = validCodes.map((c) => presetMap.get(c)!);
+          if (reasons.length === 0) {
+            reasons.push("提出された証跡画像または記述内容の適合性を確認できませんでした。");
+            validCodes.push("REJECT_GENERAL");
+          }
+          await deps.blindRepo.saveReviewerDecision(blindCaseId, {
+            status: "REJECTED",
+            rejection_codes: validCodes,
+            rejection_reasons: reasons
+          });
+          logSafeEvent({ event: "reviewer_decision", method, route: "/api/v1/reviewer/cases/:id/decide", statusCode: 200, code: "REJECT" });
+          sendJson(res, 200, { ok: true, status: "REJECTED", rejectionReasons: reasons });
+          return true;
+        }
+
+        throw new DomainHttpError(400, "INVALID_DECISION", "decision は APPROVE または REJECT を指定してください。");
+      }
+
+      // ===== Pickup Status, RAM Signed XLSX Redeem & Immediate Vault B Purge =====
       const statusMatch = pathname.match(/^\/api\/v1\/pickup\/([^/]+)\/status$/);
       if (method === "GET" && statusMatch) {
         if (!limiter.checkAndRecord(`pickup:${ipKey}`, 15, 60_000, now.getTime())) {
@@ -460,11 +697,181 @@ export function createApiHandler(deps: AppDependencies) {
         }
         const info = await deps.blindRepo.getBlindCaseStatus(blindCaseId);
         if (!info) {
-          throw new DomainHttpError(404, "CASE_NOT_FOUND", "指定された案件番号は見つかりません（または期限切れ削除済みです）。");
+          throw new DomainHttpError(404, "CASE_NOT_FOUND", "指定された案件番号は見つかりません（または受取済・期限切れ削除済みです）。");
         }
         logSafeEvent({ event: "pickup_status_ok", method, route: "/api/v1/pickup/:id/status", statusCode: 200 });
         sendJson(res, 200, { ok: true, caseInfo: info });
         return true;
+      }
+
+      const redeemMatch = pathname.match(/^\/api\/v1\/pickup\/([^/]+)\/redeem$/);
+      if (method === "POST" && redeemMatch) {
+        const blindCaseId = redeemMatch[1];
+        if (!isValidBlindCaseId(blindCaseId)) {
+          throw new DomainHttpError(400, "INVALID_BLIND_CASE_ID", "案件番号の形式が不正です。");
+        }
+        const raw = await readBodyWithLimit(req, MAX_SMALL_JSON_BYTES);
+        const body = parseJsonObjectSafely(raw, MAX_SMALL_JSON_BYTES);
+
+        const ts = await resolveTurnstileRuntime();
+        await verifyAndConsumeTurnstile(body.turnstileToken, "pickup_redeem", undefined, {
+          secretKey: ts.secretKey,
+          isTestKey: ts.isTestKey,
+          store: deps.turnstileStore,
+          fetcher: deps.turnstileFetcher
+        });
+
+        const rec = await deps.blindRepo.getBlindCaseRecord(blindCaseId);
+        if (!rec) {
+          throw new DomainHttpError(404, "CASE_NOT_FOUND", "案件が見つかりません（すでに受取完了・削除済みの可能性があります）。");
+        }
+        if (rec.status !== "APPROVED_READY" || !rec.reviewer_approval) {
+          throw new DomainHttpError(409, "NOT_READY_FOR_PICKUP", "この案件はまだ確認完了していません。");
+        }
+
+        const keys = await deps.identityRepo.getOrCreateHybridSigningKeys();
+        const approvalCheck = verifyHybridAttestation(rec.reviewer_approval, toPublicKeyBundle(keys));
+        if (!approvalCheck.valid) {
+          throw new DomainHttpError(500, "APPROVAL_SIG_INVALID", "確認署名の整合性検証に失敗しました。");
+        }
+
+        const kPickup = decodePickupKey(body.kPickupB64Url);
+        try {
+          let decrypted: Record<string, unknown>;
+          try {
+            decrypted = decryptIdentityWithPickupKey(rec.client_wrapped_identity, kPickup, blindCaseId);
+          } catch {
+            throw new DomainHttpError(403, "PICKUP_KEY_INVALID", "受取鍵（K_pickup）が一致しないため復号できませんでした。");
+          }
+
+          const decryptedIdentity: Record<string, string> = {};
+          for (const f of ["org_name", "corporate_number", "hq_location", "representative_title", "representative_name", "scope_unit_label"]) {
+            if (decrypted[f] !== undefined) decryptedIdentity[f] = String(decrypted[f]);
+          }
+          const decryptedCustom =
+            decrypted.customAnswers && typeof decrypted.customAnswers === "object"
+              ? (decrypted.customAnswers as Record<string, string>)
+              : undefined;
+
+          const approvalManifest = rec.reviewer_approval.manifest;
+          const signedXlsx = buildSignedOfficialXlsxInRam({
+            blindCaseId,
+            ruleDictionaryVersion: rec.rule_dictionary_version,
+            env: rec.scrubbed_payload.env,
+            criterionDone: rec.scrubbed_payload.criterionDone,
+            decryptedIdentity,
+            decryptedCustomAnswers: decryptedCustom,
+            reviewerName: approvalManifest.reviewerName,
+            reviewerExpertId: approvalManifest.reviewerExpertId,
+            confirmedDate: approvalManifest.confirmedDate,
+            reviewerApprovalSha256: rec.reviewer_approval.signature.manifestSha256,
+            signingKeys: keys
+          });
+
+          // Extract k-anonymized statistical telemetry to Vault C (ZERO PII, ZERO join keys)
+          await deps.telemetryRepo
+            .recordTelemetry(
+              buildAnonymousTelemetryEvent({
+                now,
+                coarseProfile: rec.scrubbed_payload.coarseProfile,
+                env: rec.scrubbed_payload.env,
+                applicableCount: rec.applicable_count ?? 76,
+                naCriteriaIds: rec.na_criteria_ids ?? [],
+                stage1Flags: rec.deterministic_audit?.flags ?? [],
+                outcome: "APPROVED"
+              })
+            )
+            .catch(() => undefined);
+
+          // Immediately purge Vault B case + redacted evidence JPEGs
+          await deps.blindRepo.purgeBlindCaseCompletely(blindCaseId);
+
+          // Release Vault A corporate simultaneous-case lock using decrypted corp number in RAM
+          const corpDigits = normalizeCorporateNumber(decryptedIdentity.corporate_number);
+          if (corpDigits) {
+            const pepper = await deps.identityRepo.getOrCreateCorpPepper();
+            const orgHash = crypto.createHmac("sha256", pepper).update(corpDigits, "utf8").digest("hex");
+            await deps.identityRepo.releaseOrgLock(orgHash);
+          }
+
+          logSafeEvent({ event: "pickup_redeemed_and_purged", method, route: "/api/v1/pickup/:id/redeem", statusCode: 200 });
+          sendJson(res, 200, {
+            ok: true,
+            purged: true,
+            filename: signedXlsx.filename,
+            xlsxBase64: signedXlsx.xlsxBuffer.toString("base64"),
+            attestation: signedXlsx.attestation
+          });
+          return true;
+        } finally {
+          kPickup.fill(0);
+        }
+      }
+
+      const ackRejectMatch = pathname.match(/^\/api\/v1\/pickup\/([^/]+)\/ack-reject$/);
+      if (method === "POST" && ackRejectMatch) {
+        const blindCaseId = ackRejectMatch[1];
+        if (!isValidBlindCaseId(blindCaseId)) {
+          throw new DomainHttpError(400, "INVALID_BLIND_CASE_ID", "案件番号の形式が不正です。");
+        }
+        const raw = await readBodyWithLimit(req, MAX_SMALL_JSON_BYTES);
+        const body = parseJsonObjectSafely(raw, MAX_SMALL_JSON_BYTES);
+
+        const ts = await resolveTurnstileRuntime();
+        await verifyAndConsumeTurnstile(body.turnstileToken, "pickup_redeem", undefined, {
+          secretKey: ts.secretKey,
+          isTestKey: ts.isTestKey,
+          store: deps.turnstileStore,
+          fetcher: deps.turnstileFetcher
+        });
+
+        const rec = await deps.blindRepo.getBlindCaseRecord(blindCaseId);
+        if (!rec) {
+          throw new DomainHttpError(404, "CASE_NOT_FOUND", "案件が見つかりません。");
+        }
+        if (rec.status !== "REJECTED" && rec.status !== "AUTO_REJECTED") {
+          throw new DomainHttpError(409, "INVALID_CASE_STATE", "差戻し状態の案件のみロック解除できます。");
+        }
+
+        const kPickup = decodePickupKey(body.kPickupB64Url);
+        try {
+          let decrypted: Record<string, unknown>;
+          try {
+            decrypted = decryptIdentityWithPickupKey(rec.client_wrapped_identity, kPickup, blindCaseId);
+          } catch {
+            throw new DomainHttpError(403, "PICKUP_KEY_INVALID", "受取鍵（K_pickup）が一致しないため復号できませんでした。");
+          }
+
+          await deps.telemetryRepo
+            .recordTelemetry(
+              buildAnonymousTelemetryEvent({
+                now,
+                coarseProfile: rec.scrubbed_payload.coarseProfile,
+                env: rec.scrubbed_payload.env,
+                applicableCount: rec.applicable_count ?? 76,
+                naCriteriaIds: rec.na_criteria_ids ?? [],
+                stage1Flags: rec.deterministic_audit?.flags ?? [],
+                rejectionTags: rec.rejection_codes ?? [],
+                outcome: "REJECTED"
+              })
+            )
+            .catch(() => undefined);
+
+          await deps.blindRepo.purgeBlindCaseCompletely(blindCaseId);
+
+          const corpDigits = normalizeCorporateNumber(decrypted.corporate_number);
+          if (corpDigits) {
+            const pepper = await deps.identityRepo.getOrCreateCorpPepper();
+            const orgHash = crypto.createHmac("sha256", pepper).update(corpDigits, "utf8").digest("hex");
+            await deps.identityRepo.releaseOrgLock(orgHash);
+          }
+
+          logSafeEvent({ event: "pickup_reject_acked_and_purged", method, route: "/api/v1/pickup/:id/ack-reject", statusCode: 200 });
+          sendJson(res, 200, { ok: true, purged: true, unlocked: true });
+          return true;
+        } finally {
+          kPickup.fill(0);
+        }
       }
 
       sendJson(res, 404, { ok: false, code: "NOT_FOUND", message: "APIエンドポイントが見つかりません。" });
@@ -474,7 +881,11 @@ export function createApiHandler(deps: AppDependencies) {
         logSafeEvent({
           event: pathname.includes("preflight") ? "handoff_preflight_rejected" : "case_submit_rejected",
           method,
-          route: pathname.startsWith("/api/v1/pickup/") ? "/api/v1/pickup/:id/status" : pathname,
+          route: pathname.startsWith("/api/v1/pickup/")
+            ? "/api/v1/pickup/:id/*"
+            : pathname.startsWith("/api/v1/reviewer/cases/")
+            ? "/api/v1/reviewer/cases/:id/*"
+            : pathname,
           statusCode: err.statusCode,
           code: err.code
         });
@@ -484,7 +895,7 @@ export function createApiHandler(deps: AppDependencies) {
       logSafeEvent({
         event: "internal_error",
         method,
-        route: pathname.startsWith("/api/v1/pickup/") ? "/api/v1/pickup/:id/status" : pathname,
+        route: pathname.startsWith("/api/v1/pickup/") ? "/api/v1/pickup/:id/*" : pathname,
         statusCode: 500
       });
       sendJson(res, 500, { ok: false, code: "INTERNAL_ERROR", message: "サーバー内部エラーが発生しました。" });

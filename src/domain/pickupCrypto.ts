@@ -53,7 +53,7 @@ export function validateWrappedEnvelope(env: unknown, expectedBlindCaseId: strin
   if (iv.length !== 12) {
     throw new DomainHttpError(400, "INVALID_ENVELOPE_IV", "AES-GCM IV長は12バイトである必要があります。");
   }
-  if (ct.length < 32 || ct.length > 8192) {
+  if (ct.length < 32 || ct.length > 65536) {
     throw new DomainHttpError(400, "INVALID_ENVELOPE_CT", "暗号封筒サイズが不適切です。");
   }
   return {
