@@ -1,15 +1,40 @@
 import { PreScoreReport } from "../domain/deterministicScorer";
+import { HybridSignedManifest, HybridSigningKeyPair } from "../domain/hybridPqcSigner";
 import { WrappedIdentityEnvelope } from "../domain/pickupCrypto";
 import { ScrubbedAssessmentPayload } from "../domain/scrubber";
+import { AnonymousTelemetryEvent } from "../domain/telemetryExtractor";
 
 export type BlindCaseStatus =
   | "QUEUED_AI"
   | "AUTO_REJECTED"
   | "QUEUED_HUMAN"
+  | "REJECTED"
   | "APPROVED_READY"
   | "PURGED";
 
 export type EvidenceSlotId = "ev_mfa" | "ev_backup" | "ev_endpoint" | "ev_router";
+
+export interface ReviewerProfile {
+  email: string;
+  name: string;
+  expertId: string;
+}
+
+export interface TurnstileRuntimeConfig {
+  siteKey: string;
+  secretKey: string;
+  isTestKey: boolean;
+}
+
+export interface ReviewerApprovalManifest extends Record<string, unknown> {
+  blindCaseId: string;
+  decision: "APPROVE";
+  confirmedDate: string;
+  reviewerName: string;
+  reviewerExpertId: string;
+  ruleDictionaryVersion: string;
+  scrubbedPayloadSha256: string;
+}
 
 /**
  * Vault A record (scs-vault-a-identity).
@@ -38,6 +63,10 @@ export interface LockRollbackSnapshot {
 
 export interface IdentityVaultRepository {
   getOrCreateCorpPepper(): Promise<Buffer>;
+  getOrCreateHybridSigningKeys(): Promise<HybridSigningKeyPair>;
+  getReviewerProfileIfAllowed(email: string): Promise<ReviewerProfile | null>;
+  getTurnstileRuntimeConfig(): Promise<TurnstileRuntimeConfig | null>;
+  tryConsumeMonthlyAiQuota(monthBucket: string, maxCalls: number): Promise<boolean>;
   checkAndAcquireOrgLock(input: {
     org_hash: string;
     corporate_number: string;
@@ -50,6 +79,7 @@ export interface IdentityVaultRepository {
     now: Date;
   }): Promise<LockRollbackSnapshot>;
   rollbackOrgLock(orgHash: string, snapshot: LockRollbackSnapshot): Promise<void>;
+  releaseOrgLock(orgHash: string): Promise<void>;
 }
 
 /**
@@ -82,10 +112,15 @@ export interface BlindVaultRecord {
   expires_at: string;
   status: BlindCaseStatus;
   rule_dictionary_version: string;
+  applicable_count?: number;
+  na_criteria_ids?: string[];
   scrubbed_payload: ScrubbedAssessmentPayload;
   redacted_images: BlindEvidenceMeta[];
   client_wrapped_identity: WrappedIdentityEnvelope;
   deterministic_audit: PreScoreReport;
+  reviewer_approval?: HybridSignedManifest<ReviewerApprovalManifest>;
+  rejection_reasons?: string[];
+  rejection_codes?: string[];
 }
 
 export interface BlindCasePublicStatus {
@@ -96,11 +131,60 @@ export interface BlindCasePublicStatus {
   evidence_count: number;
   deterministic_score: number;
   deterministic_mode: string;
+  lane: string;
   checks: Array<{ id: string; ok: boolean; detail: string }>;
   flags: string[];
+  rejection_reasons?: string[];
+  rejection_codes?: string[];
+}
+
+export interface ReviewerQueueItem {
+  blind_case_id: string;
+  status: BlindCaseStatus;
+  lane: string;
+  created_date_bucket: string;
+  expires_at: string;
+  evidence_count: number;
+  deterministic_score: number;
+  flags: string[];
+  summary_lines: string[];
+  recommended_minutes: number;
+}
+
+export interface ReviewerCaseDetail {
+  record: Omit<BlindVaultRecord, "client_wrapped_identity">;
+  evidences: Array<{ slot_id: EvidenceSlotId; jpeg_b64: string; byte_length: number; redaction_count: number }>;
 }
 
 export interface BlindVaultRepository {
   saveBlindCase(record: BlindVaultRecord, evidences: BlindEvidenceDoc[]): Promise<void>;
   getBlindCaseStatus(blindCaseId: string): Promise<BlindCasePublicStatus | null>;
+  getBlindCaseRecord(blindCaseId: string): Promise<BlindVaultRecord | null>;
+  listReviewerQueue(): Promise<ReviewerQueueItem[]>;
+  getBlindCaseForReviewer(blindCaseId: string): Promise<ReviewerCaseDetail | null>;
+  saveReviewerDecision(
+    blindCaseId: string,
+    update: {
+      status: "APPROVED_READY" | "REJECTED";
+      reviewer_approval?: HybridSignedManifest<ReviewerApprovalManifest>;
+      rejection_reasons?: string[];
+      rejection_codes?: string[];
+    }
+  ): Promise<void>;
+  purgeBlindCaseCompletely(blindCaseId: string): Promise<void>;
+}
+
+/**
+ * Vault C record (scs-vault-c-telemetry).
+ * Permanent k-anonymized ASCII-only statistical corpus. ZERO PII, ZERO join keys.
+ */
+export interface TelemetrySummary {
+  total_events: number;
+  by_outcome: Record<string, number>;
+  by_industry_k_safe: Record<string, number>;
+}
+
+export interface TelemetryVaultRepository {
+  recordTelemetry(event: AnonymousTelemetryEvent): Promise<void>;
+  getTelemetrySummary(): Promise<TelemetrySummary>;
 }

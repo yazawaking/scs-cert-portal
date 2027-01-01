@@ -141,8 +141,11 @@ export function assertNoResidualIdentity(scrubbedSerialized: string, forbiddenTe
   }
 }
 
+import { CoarseOrgProfile, normalizeCoarseProfile } from "./telemetryExtractor";
+
 export interface ScrubbedAssessmentPayload {
   env: Record<string, unknown>;
+  coarseProfile: CoarseOrgProfile;
   clusterAnswers: Record<string, string>;
   criterionDone: Record<string, boolean>;
   customAnswersScrubbed: Record<string, string>;
@@ -242,6 +245,7 @@ export function scrubPayloadForBlindVault(
 
   const result: ScrubbedAssessmentPayload = {
     env: safeEnv,
+    coarseProfile: normalizeCoarseProfile(company as Record<string, unknown>),
     clusterAnswers: safeClusters,
     criterionDone: safeCriterionDone,
     customAnswersScrubbed: scrubbedCustom,

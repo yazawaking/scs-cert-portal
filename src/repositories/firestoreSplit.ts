@@ -1,7 +1,9 @@
 import crypto from "node:crypto";
-import { Firestore, getFirestore } from "firebase-admin/firestore";
 import { App } from "firebase-admin/app";
+import { FieldValue, Firestore, getFirestore } from "firebase-admin/firestore";
 import { DomainHttpError } from "../domain/handoffValidator";
+import { generateHybridSigningKeyPair, HybridSignedManifest, HybridSigningKeyPair } from "../domain/hybridPqcSigner";
+import { AnonymousTelemetryEvent, assertTelemetryEventIsNonIdentifying } from "../domain/telemetryExtractor";
 import { TurnstileStore } from "../domain/turnstile";
 import {
   BlindCasePublicStatus,
@@ -10,11 +12,19 @@ import {
   BlindVaultRepository,
   IdentityVaultRecord,
   IdentityVaultRepository,
-  LockRollbackSnapshot
+  LockRollbackSnapshot,
+  ReviewerApprovalManifest,
+  ReviewerCaseDetail,
+  ReviewerProfile,
+  ReviewerQueueItem,
+  TelemetrySummary,
+  TelemetryVaultRepository,
+  TurnstileRuntimeConfig
 } from "./types";
 
 export const VAULT_A_DB_ID = "scs-vault-a-identity";
 export const VAULT_B_DB_ID = "scs-vault-b-blind";
+export const VAULT_C_DB_ID = "scs-vault-c-telemetry";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const LOCK_DURATION_MS = 14 * DAY_MS;
@@ -27,12 +37,14 @@ function isAlreadyExistsError(err: unknown): boolean {
 
 /**
  * Physically separated Vault A adapter (scs-vault-a-identity).
- * Stores ONLY corporate identity locks and CSPRNG server pepper.
- * NEVER stores blind_case_id or security assessment data.
+ * Stores corporate locks, CSPRNG pepper, Hybrid PQC signing keys, reviewer allowlist,
+ * Turnstile runtime secrets, and monthly AI quota counters.
+ * NEVER stores blind_case_id or security assessment answers.
  */
 export class FirestoreVaultARepo implements IdentityVaultRepository {
   private readonly db: Firestore;
   private cachedPepper: Buffer | null = null;
+  private cachedHybridKeys: HybridSigningKeyPair | null = null;
 
   constructor(adminApp: App, databaseId: string = VAULT_A_DB_ID) {
     this.db = getFirestore(adminApp, databaseId);
@@ -68,6 +80,81 @@ export class FirestoreVaultARepo implements IdentityVaultRepository {
       }
       throw err;
     }
+  }
+
+  async getOrCreateHybridSigningKeys(): Promise<HybridSigningKeyPair> {
+    if (this.cachedHybridKeys) return this.cachedHybridKeys;
+    const ref = this.db.collection("system_secrets").doc("hybrid_pqc_signing_key_v1");
+    const snap = await ref.get();
+    if (snap.exists) {
+      const d = snap.data() as HybridSigningKeyPair | undefined;
+      if (d?.keyId && d?.ed25519PrivatePem && d?.mlDsa65SecretKeyB64) {
+        this.cachedHybridKeys = d;
+        return d;
+      }
+    }
+    const generated = generateHybridSigningKeyPair();
+    try {
+      await ref.create({ ...generated });
+      this.cachedHybridKeys = generated;
+      return generated;
+    } catch (err) {
+      if (isAlreadyExistsError(err)) {
+        const retry = await ref.get();
+        const d = retry.data() as HybridSigningKeyPair | undefined;
+        if (d?.keyId && d?.ed25519PrivatePem && d?.mlDsa65SecretKeyB64) {
+          this.cachedHybridKeys = d;
+          return d;
+        }
+      }
+      throw err;
+    }
+  }
+
+  async getReviewerProfileIfAllowed(email: string): Promise<ReviewerProfile | null> {
+    const target = email.trim().toLowerCase();
+    const snap = await this.db.collection("system_secrets").doc("reviewer_allowlist").get();
+    if (!snap.exists) return null;
+    const entries = snap.data()?.reviewers;
+    if (!Array.isArray(entries)) return null;
+    for (const item of entries) {
+      if (item && typeof item === "object") {
+        const rec = item as Record<string, unknown>;
+        if (String(rec.email ?? "").trim().toLowerCase() === target) {
+          return {
+            email: target,
+            name: String(rec.name ?? ""),
+            expertId: String(rec.expertId ?? rec.expert_id ?? "")
+          };
+        }
+      }
+    }
+    return null;
+  }
+
+  async getTurnstileRuntimeConfig(): Promise<TurnstileRuntimeConfig | null> {
+    const snap = await this.db.collection("system_secrets").doc("turnstile_config").get();
+    if (!snap.exists) return null;
+    const d = snap.data();
+    const siteKey = String(d?.site_key ?? "").trim();
+    const secretKey = String(d?.secret_key ?? "").trim();
+    if (!siteKey || !secretKey) return null;
+    return { siteKey, secretKey, isTestKey: Boolean(d?.is_test_key === true) };
+  }
+
+  async tryConsumeMonthlyAiQuota(monthBucket: string, maxCalls: number): Promise<boolean> {
+    const ref = this.db.collection("system_quotas").doc(`ai_${monthBucket}`);
+    return this.db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      const count = snap.exists ? Number(snap.data()?.count ?? 0) : 0;
+      if (count >= maxCalls) return false;
+      if (!snap.exists) {
+        tx.create(ref, { month_bucket: monthBucket, count: 1, updated_at: new Date().toISOString() });
+      } else {
+        tx.update(ref, { count: FieldValue.increment(1), updated_at: new Date().toISOString() });
+      }
+      return true;
+    });
   }
 
   async checkAndAcquireOrgLock(input: {
@@ -112,8 +199,7 @@ export class FirestoreVaultARepo implements IdentityVaultRepository {
         }
 
         const nextRecord: IdentityVaultRecord = {
-          org_hash: input.org_hash,
-          corporate_number: input.corporate_number,
+          ...existing,
           org_name: input.org_name,
           hq_location: input.hq_location,
           representative_title: input.representative_title,
@@ -123,7 +209,6 @@ export class FirestoreVaultARepo implements IdentityVaultRepository {
           active_case_lock_until: lockUntilIso,
           submit_count_24h: currentCount + 1,
           window_start_at: windowStart,
-          created_at: existing.created_at,
           updated_at: nowIso
         };
         tx.set(ref, nextRecord);
@@ -158,12 +243,22 @@ export class FirestoreVaultARepo implements IdentityVaultRepository {
       await ref.set(snapshot.previous);
     }
   }
+
+  async releaseOrgLock(orgHash: string): Promise<void> {
+    const ref = this.db.collection("identities").doc(orgHash);
+    const snap = await ref.get();
+    if (!snap.exists) return;
+    await ref.update({
+      active_case_lock_until: null,
+      updated_at: new Date().toISOString()
+    });
+  }
 }
 
 /**
  * Physically separated Vault B adapter (scs-vault-b-blind).
  * Stores ONLY anonymous scrubbed cases, separate JPEG evidence docs (<=180KB),
- * and single-use Turnstile consumption hashes.
+ * and single-use Turnstile consumption hashes. Purged immediately upon pickup.
  */
 export class FirestoreVaultBRepo implements BlindVaultRepository, TurnstileStore {
   private readonly db: Firestore;
@@ -174,7 +269,6 @@ export class FirestoreVaultBRepo implements BlindVaultRepository, TurnstileStore
 
   async saveBlindCase(record: BlindVaultRecord, evidences: BlindEvidenceDoc[]): Promise<void> {
     const caseRef = this.db.collection("blind_cases").doc(record.blind_case_id);
-    // Reserve blind_case_id atomically before saving evidence docs.
     try {
       await caseRef.create(record);
     } catch (err) {
@@ -189,7 +283,6 @@ export class FirestoreVaultBRepo implements BlindVaultRepository, TurnstileStore
         await this.db.collection("blind_evidences").doc(ev.evidence_id).create(ev);
       }
     } catch (err) {
-      // Compensate partially saved case doc if an evidence write fails.
       await caseRef.delete().catch(() => undefined);
       throw err;
     }
@@ -207,9 +300,108 @@ export class FirestoreVaultBRepo implements BlindVaultRepository, TurnstileStore
       evidence_count: Array.isArray(rec.redacted_images) ? rec.redacted_images.length : 0,
       deterministic_score: rec.deterministic_audit?.score ?? 0,
       deterministic_mode: rec.deterministic_audit?.mode ?? "MODE_0_DETERMINISTIC_ZERO_COST",
+      lane: rec.deterministic_audit?.lane ?? "FOCUSED_REVIEW",
       checks: Array.isArray(rec.deterministic_audit?.checks) ? rec.deterministic_audit.checks : [],
-      flags: Array.isArray(rec.deterministic_audit?.flags) ? rec.deterministic_audit.flags : []
+      flags: Array.isArray(rec.deterministic_audit?.flags) ? rec.deterministic_audit.flags : [],
+      rejection_reasons: rec.rejection_reasons,
+      rejection_codes: rec.rejection_codes
     };
+  }
+
+  async getBlindCaseRecord(blindCaseId: string): Promise<BlindVaultRecord | null> {
+    const snap = await this.db.collection("blind_cases").doc(blindCaseId).get();
+    if (!snap.exists) return null;
+    return snap.data() as BlindVaultRecord;
+  }
+
+  async listReviewerQueue(): Promise<ReviewerQueueItem[]> {
+    const snap = await this.db.collection("blind_cases").where("status", "==", "QUEUED_HUMAN").limit(50).get();
+    const items: ReviewerQueueItem[] = [];
+    for (const doc of snap.docs) {
+      const rec = doc.data() as BlindVaultRecord;
+      items.push({
+        blind_case_id: rec.blind_case_id,
+        status: rec.status,
+        lane: rec.deterministic_audit?.lane ?? "FOCUSED_REVIEW",
+        created_date_bucket: rec.created_date_bucket,
+        expires_at: rec.expires_at,
+        evidence_count: Array.isArray(rec.redacted_images) ? rec.redacted_images.length : 0,
+        deterministic_score: rec.deterministic_audit?.score ?? 0,
+        flags: Array.isArray(rec.deterministic_audit?.flags) ? rec.deterministic_audit.flags : [],
+        summary_lines: Array.isArray(rec.deterministic_audit?.summaryLines) ? rec.deterministic_audit.summaryLines : [],
+        recommended_minutes: rec.deterministic_audit?.recommendedMinutesForHuman ?? 2
+      });
+    }
+    return items.sort((a, b) => a.created_date_bucket.localeCompare(b.created_date_bucket));
+  }
+
+  async getBlindCaseForReviewer(blindCaseId: string): Promise<ReviewerCaseDetail | null> {
+    const snap = await this.db.collection("blind_cases").doc(blindCaseId).get();
+    if (!snap.exists) return null;
+    const raw = snap.data() as BlindVaultRecord;
+    const { client_wrapped_identity: _omit, ...safeRecord } = raw;
+
+    const evidences: ReviewerCaseDetail["evidences"] = [];
+    for (const meta of raw.redacted_images ?? []) {
+      const evSnap = await this.db.collection("blind_evidences").doc(meta.evidence_id).get();
+      if (evSnap.exists) {
+        const ev = evSnap.data() as BlindEvidenceDoc;
+        evidences.push({
+          slot_id: meta.slot_id,
+          jpeg_b64: ev.jpeg_b64,
+          byte_length: meta.byte_length,
+          redaction_count: meta.redaction_count
+        });
+      }
+    }
+    return { record: safeRecord, evidences };
+  }
+
+  async saveReviewerDecision(
+    blindCaseId: string,
+    update: {
+      status: "APPROVED_READY" | "REJECTED";
+      reviewer_approval?: HybridSignedManifest<ReviewerApprovalManifest>;
+      rejection_reasons?: string[];
+      rejection_codes?: string[];
+    }
+  ): Promise<void> {
+    const ref = this.db.collection("blind_cases").doc(blindCaseId);
+    const snap = await ref.get();
+    if (!snap.exists) throw new DomainHttpError(404, "CASE_NOT_FOUND", "案件が見つかりません。");
+    const rec = snap.data() as BlindVaultRecord;
+
+    if (update.status === "APPROVED_READY") {
+      await ref.update({
+        status: "APPROVED_READY",
+        reviewer_approval: update.reviewer_approval ?? null
+      });
+    } else {
+      await ref.update({
+        status: "REJECTED",
+        rejection_reasons: update.rejection_reasons ?? [],
+        rejection_codes: update.rejection_codes ?? [],
+        redacted_images: []
+      });
+      // Immediately delete redacted evidence JPEGs on rejection.
+      for (const meta of rec.redacted_images ?? []) {
+        await this.db.collection("blind_evidences").doc(meta.evidence_id).delete().catch(() => undefined);
+      }
+    }
+  }
+
+  async purgeBlindCaseCompletely(blindCaseId: string): Promise<void> {
+    const ref = this.db.collection("blind_cases").doc(blindCaseId);
+    const snap = await ref.get();
+    const rec = snap.exists ? (snap.data() as BlindVaultRecord) : null;
+    for (const meta of rec?.redacted_images ?? []) {
+      await this.db.collection("blind_evidences").doc(meta.evidence_id).delete().catch(() => undefined);
+    }
+    const evSnap = await this.db.collection("blind_evidences").where("blind_case_id", "==", blindCaseId).get();
+    for (const doc of evSnap.docs) {
+      await doc.ref.delete().catch(() => undefined);
+    }
+    await ref.delete().catch(() => undefined);
   }
 
   async consumeTokenOnce(tokenHash: string, action: string, ttlMs: number): Promise<boolean> {
@@ -229,5 +421,43 @@ export class FirestoreVaultBRepo implements BlindVaultRepository, TurnstileStore
       }
       throw err;
     }
+  }
+}
+
+/**
+ * Physically separated Vault C adapter (scs-vault-c-telemetry).
+ * Stores permanent k-anonymized ASCII-only statistical events. ZERO PII, ZERO join keys.
+ */
+export class FirestoreVaultCRepo implements TelemetryVaultRepository {
+  private readonly db: Firestore;
+
+  constructor(adminApp: App, databaseId: string = VAULT_C_DB_ID) {
+    this.db = getFirestore(adminApp, databaseId);
+  }
+
+  async recordTelemetry(event: AnonymousTelemetryEvent): Promise<void> {
+    assertTelemetryEventIsNonIdentifying(event);
+    const docId = crypto.randomUUID();
+    await this.db.collection("telemetry_events").doc(docId).create(event);
+  }
+
+  async getTelemetrySummary(): Promise<TelemetrySummary> {
+    const snap = await this.db.collection("telemetry_events").limit(500).get();
+    const byOutcome: Record<string, number> = {};
+    const byIndustryRaw: Record<string, number> = {};
+    for (const doc of snap.docs) {
+      const ev = doc.data() as AnonymousTelemetryEvent;
+      byOutcome[ev.outcome] = (byOutcome[ev.outcome] ?? 0) + 1;
+      byIndustryRaw[ev.industry_coarse] = (byIndustryRaw[ev.industry_coarse] ?? 0) + 1;
+    }
+    const byIndustryKSafe: Record<string, number> = {};
+    for (const [k, v] of Object.entries(byIndustryRaw)) {
+      if (v >= 10) byIndustryKSafe[k] = v;
+    }
+    return {
+      total_events: snap.size,
+      by_outcome: byOutcome,
+      by_industry_k_safe: byIndustryKSafe
+    };
   }
 }

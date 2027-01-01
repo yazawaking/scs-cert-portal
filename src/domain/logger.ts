@@ -5,7 +5,12 @@ export type SafeLogEvent =
   | "handoff_preflight_rejected"
   | "case_submitted"
   | "case_submit_rejected"
+  | "stage1_auto_rejected"
   | "pickup_status_ok"
+  | "pickup_redeemed_and_purged"
+  | "pickup_reject_acked_and_purged"
+  | "reviewer_decision"
+  | "crypto_verify"
   | "rate_limited"
   | "internal_error";
 

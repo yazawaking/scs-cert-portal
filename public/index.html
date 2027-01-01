@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="referrer" content="no-referrer" />
-  <title>SCS評価ドットコム 専門家確認ポータル（無償・二重盲検）</title>
+  <title>SCS評価ドットコム 専門家確認ポータル（無償・三重分離・耐量子署名）</title>
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
@@ -17,6 +17,8 @@
       <nav class="header-nav" aria-label="主要メニュー">
         <a href="/" class="nav-link" id="link-gate">提出トップ</a>
         <a href="/pickup" class="nav-link" id="link-pickup">状況確認・受取</a>
+        <a href="/verify" class="nav-link" id="link-verify">署名検証</a>
+        <a href="/reviewer" class="nav-link" id="link-reviewer">確認員</a>
         <div id="auth-area" class="auth-area">
           <button type="button" id="btn-header-signin" class="btn btn-sm btn-outline-light">Googleでサインイン</button>
           <span id="auth-user-chip" class="user-chip hidden"></span>
@@ -45,8 +47,8 @@
 
         <div class="trust-grid">
           <div class="trust-pill">✓ 社名・法人番号と回答データを物理的に分離</div>
-          <div class="trust-pill">✓ 受取鍵（K_pickup）は手元のみに保持</div>
-          <div class="trust-pill">✓ 黒塗り画像から位置情報・メタデータを強制除去</div>
+          <div class="trust-pill">✓ 受取鍵（K_pickup）は手元のみ・受取後即削除</div>
+          <div class="trust-pill">✓ 耐量子ハイブリッド署名（Ed25519 + ML-DSA-65）</div>
         </div>
 
         <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="引き継ぎファイルをドロップまたは選択">
@@ -66,11 +68,11 @@
       </div>
 
       <div class="card info-card">
-        <h2>提出から受取までの3ステップ</h2>
+        <h2>提出から受取までの3ステップ（目安3〜7営業日・非同期バッチ確認）</h2>
         <ol class="step-list">
           <li><strong>匿名化プレビュー確認：</strong>引き継ぎファイル内の社名・担当者名・メールアドレス・IPアドレスが自動置換されたことを確認します。</li>
           <li><strong>黒塗り証跡3点＋1点（任意）：</strong>ブラウザ上で直接黒塗りして位置情報等を削除します。画像は端末外に出る前に圧縮（180KB以下）されます。</li>
-          <li><strong>法人ドメイン確認と提出：</strong>Googleアカウントで法人メールを確認して提出します。完了時に発行される受取URL（<code>#CASE-XXXX.鍵</code>）を大切に保管してください。</li>
+          <li><strong>法人ドメイン確認と提出：</strong>Googleアカウントで法人メールを確認して提出します。完了時に発行される受取URL（<code>#CASE-XXXX.鍵</code>）を保管してください。</li>
         </ol>
         <p class="note-box">
           <strong>Google Workspace をお使いでない企業様（Microsoft 365 等）へ：</strong><br />
@@ -100,13 +102,13 @@
       <div class="card">
         <h2>2. 急所スクショの黒塗りアップロード（必須3点＋任意1点）</h2>
         <p class="helper">
-          画像を選択し、社名・個人名・メールアドレス・IPアドレス・テナントID等の箇所をドラッグ（スマホは指でなぞる）して黒塗りしてください。送信前にブラウザ内で再エンコード（180KB以下）され、撮影情報・位置情報も強制除去されます。
+          画像を選択し、社名・個人名・メールアドレス・IPアドレス・テナントID等の箇所をドラッグ（スマホは指でなぞる）して黒塗りしてください。別スロットへの同一画像使い回しや120×90px未満の画像は自動チェックで差し戻されます。
         </p>
         <div id="evidence-slots" class="evidence-grid"></div>
       </div>
 
       <div class="card">
-        <h2>3. 確認事項への同意・法人確認・提出</h2>
+        <h2>3. 確認事項・データ取扱ポリシーへの同意・法人確認・提出</h2>
         <div class="consent-list">
           <label class="consent-item">
             <input type="checkbox" id="chk-truth" />
@@ -118,9 +120,24 @@
           </label>
           <label class="consent-item">
             <input type="checkbox" id="chk-async" />
-            <span>完全非同期での確認であり、1法人同時1件まで・提出データは確認完了または14日後に削除されることに同意します。</span>
+            <span>完全非同期での確認（目安3〜7営業日・1法人同時1件まで）であり、<strong>社名暗号封筒および証跡画像は受取完了後（未受取時も14日後）に物理削除</strong>されることに同意します。</span>
+          </label>
+          <label class="consent-item">
+            <input type="checkbox" id="chk-telemetry" />
+            <span><strong>【匿名統計データの活用同意】</strong>本サービスを無償で維持・改善するため、社名・法人番号・個人名・画像・自由記述・企業識別子を一切含まない統計情報（業種大分類・規模帯・IT構成種別・適合傾向・不備分類・月単位集計）のみを分離保管し、診断・確認精度の向上および第三者が特定不能な集計値（原則10社以上）での統計活用・支援事業に利用することに同意します。</span>
           </label>
         </div>
+
+        <details class="details-block policy-details">
+          <summary>データ取扱・匿名統計利用ポリシー（全文）を確認する</summary>
+          <div class="note-box">
+            <ul>
+              <li><strong>即時削除対象：</strong>証跡画像、自由記述回答、および暗号化された社名封筒は、確認済ファイル受取時（または差戻し解除時／14日経過時）にサーバーから完全に物理削除されます。</li>
+              <li><strong>永続蓄積する統計情報：</strong>業種大分類・従業員規模帯・地域ブロック・IT環境種別・対象外基準ID・不備分類コード・月次バケット（YYYY-MM）のASCIIコードのみを別領域に分離記録します。企業や個人を逆特定する対応表は存在しません。</li>
+              <li><strong>厳禁事項：</strong>営業リストの作成・販売、特定企業からの電話・メール営業、外部AIの再学習データへの提供は一切行いません。</li>
+            </ul>
+          </div>
+        </details>
 
         <div class="turnstile-wrap">
           <div id="turnstile-container"></div>
@@ -169,12 +186,12 @@
       </div>
     </section>
 
-    <!-- View 4: Pickup / Status Viewer -->
+    <!-- View 4: Pickup / Status Viewer & Redeem -->
     <section id="view-pickup" class="view hidden">
       <div class="card">
-        <h1>確認状況の照会・受取</h1>
+        <h1>確認状況の照会・署名済ファイル受取</h1>
         <p class="helper">
-          提出時に保存した受取URL（<code>#CASE-XXXX.鍵</code>）を開くか、案件番号（<code>CASE-...</code>）を入力して現在の審査状況を確認できます。
+          提出時に保存した受取URL（<code>#CASE-XXXX.鍵</code>）を開くか、案件番号（<code>CASE-...</code>）を入力して現在の状況を確認できます。
         </p>
         <div class="pickup-form">
           <label for="pickup-case-input" class="sr-only">匿名案件番号</label>
@@ -182,14 +199,67 @@
           <button type="button" id="btn-check-status" class="btn btn-primary">状況を確認する</button>
         </div>
         <p id="pickup-key-status" class="helper small"></p>
+
+        <div id="pickup-turnstile-wrap" class="turnstile-wrap hidden">
+          <div id="pickup-turnstile-container"></div>
+        </div>
+
         <div id="pickup-result" class="pickup-result hidden"></div>
+        <div id="pickup-action-area" class="btn-row hidden" style="margin-top: 14px;"></div>
+      </div>
+    </section>
+
+    <!-- View 5: Reviewer 30-Second Blind Cockpit -->
+    <section id="view-reviewer" class="view hidden">
+      <div class="card">
+        <div class="section-head">
+          <h1>登録セキスペ 30秒確認コックピット（完全盲検）</h1>
+          <span id="reviewer-badge" class="status-pill ok hidden"></span>
+        </div>
+        <p class="helper">
+          社名・法人番号・メールアドレス・受取鍵は一切表示されません。ショートカット：<code>A</code> 承認 / <code>R</code> 差戻し / <code>J</code> 次へ / <code>K</code> 前へ
+        </p>
+        <div id="reviewer-signin-gate" class="note-box">
+          <p>確認員アカウント（登録許可済のGoogleアカウント）でサインインしてください。</p>
+          <button type="button" id="btn-reviewer-signin" class="btn btn-primary">確認員としてGoogleでサインイン</button>
+        </div>
+
+        <div id="reviewer-workspace" class="hidden">
+          <div class="cockpit-toolbar">
+            <button type="button" id="btn-rev-refresh" class="btn btn-sm btn-outline">キュー更新</button>
+            <span id="rev-queue-count" class="helper small"></span>
+          </div>
+          <div class="cockpit-layout">
+            <aside id="rev-queue-list" class="queue-list"></aside>
+            <div id="rev-detail-pane" class="detail-pane">
+              <p class="helper">左のリストから確認対象案件を選択してください。</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- View 6: Public Hybrid PQC Signature Verifier -->
+    <section id="view-verify" class="view hidden">
+      <div class="card">
+        <h1>耐量子ハイブリッド電子署名の公開検証</h1>
+        <p class="helper">
+          確認済ファイルと同時に発行された <code>.scs-attestation.json</code> を読み込み、<strong>Ed25519</strong> と <strong>ML-DSA-65（NIST FIPS 204）</strong> の二重署名を検証します。
+        </p>
+        <div class="btn-row" style="margin-bottom: 12px;">
+          <input type="file" id="verify-file-input" accept=".json,application/json" class="sr-only" />
+          <button type="button" id="btn-verify-file" class="btn btn-outline">検証JSONファイルを選択</button>
+          <button type="button" id="btn-run-verify" class="btn btn-primary">署名を検証する</button>
+        </div>
+        <textarea id="verify-json-input" class="json-textarea" rows="8" placeholder='{"manifest": {...}, "signature": {...}}'></textarea>
+        <div id="verify-result" class="pickup-result hidden"></div>
       </div>
     </section>
   </main>
 
   <footer class="site-footer">
     <p>運営：SCS評価ドットコム（情報処理安全確保支援士 中川 紘輔 / 登録番号：第029779号）</p>
-    <p>※ 入力された法人番号・メールアドレス・評価データは完全分離管理され、公開・第三者提供・AI再学習には一切利用されません。</p>
+    <p>※ 生データ・証跡画像は受取時または14日後に即時削除。非識別化統計のみを精度向上・統計活用に利用します。</p>
   </footer>
 
   <!-- Canvas Redaction Modal -->
