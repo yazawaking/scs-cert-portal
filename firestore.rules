@@ -1,121 +1,24 @@
 rules_version = '2';
 
-// Assumed Data Model (scs-vault-a-identity):
-//   Collection users_private/{userId} (Vault A, client owner-only):
-//     - uid: string (required, immutable, == request.auth.uid, size 1..128)
-//     - email: string (required, immutable, == request.auth.token.email, valid email, size <= 320)
-//     - agreedTermsVersion: string (required, matches YYYY-MM-vN, size 1..32)
-//     - updatedAt: string (required, strict ISO-8601 UTC timestamp string, size 20..40)
-//   Server-only collections (all client access denied; Admin SDK only):
-//     - identities/{orgHash}
-//     - system_secrets/{secretId}
-//     - system_quotas/{monthId}
-//     - blind_cases/{blindCaseId} (Vault B)
-//     - blind_evidences/{evidenceId} (Vault B)
-//     - turnstile_consumptions/{tokenHash} (Vault B)
-//     - telemetry_events/{eventId} (Vault C)
+// Assumed Data Model (scs-vault-c-telemetry — Zero-Auth / Zero-PII Server-Only Hub):
+//   - /telemetry_events/{eventId}: TelemetryEventV3 (written/aggregated strictly via Cloud Run Admin SDK)
+//   - /pdca_signals/{signalId}: PdcaSignalV3 (written/aggregated strictly via Cloud Run Admin SDK)
+//   - /pow_consumptions/{powHash}: PowConsumption (written strictly via Cloud Run Admin SDK)
+// Access Matrix:
+//   - All collections deny 100% of direct browser/client reads and writes.
+//   - No user accounts or PII are stored in this database.
 
 service cloud.firestore {
   match /databases/{database}/documents {
-    function isAuthenticated() {
-      return request.auth != null;
-    }
-
-    function isOwner(userId) {
-      return isAuthenticated() && request.auth.uid == userId;
-    }
-
-    function isVaultA() {
-      return database == 'scs-vault-a-identity';
-    }
-
-    function hasRequiredFields(data, fields) {
-      return data.keys().hasAll(fields);
-    }
-
-    function hasOnlyAllowedFields(data, fields) {
-      return data.keys().hasOnly(fields);
-    }
-
-    function areImmutableFieldsUnchanged(fields) {
-      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
-    }
-
-    function isValidEmail(email) {
-      return email is string
-        && email.size() >= 5
-        && email.size() <= 320
-        && email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+[.][a-zA-Z]{2,}$");
-    }
-
-    function isValidIsoTimestamp(ts) {
-      return ts is string
-        && ts.size() >= 20
-        && ts.size() <= 40
-        && ts.matches("^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]([.][0-9]+)?Z$");
-    }
-
-    function isValidTermsVersion(v) {
-      return v is string
-        && v.size() >= 9
-        && v.size() <= 32
-        && v.matches("^[0-9]{4}-(0[1-9]|1[0-2])-v[0-9]+$");
-    }
-
-    function isValidUserPrivate(data) {
-      return hasRequiredFields(data, ['uid', 'email', 'agreedTermsVersion', 'updatedAt'])
-        && hasOnlyAllowedFields(data, ['uid', 'email', 'agreedTermsVersion', 'updatedAt'])
-        && data.uid is string
-        && data.uid.size() >= 1
-        && data.uid.size() <= 128
-        && isValidEmail(data.email)
-        && isValidTermsVersion(data.agreedTermsVersion)
-        && isValidIsoTimestamp(data.updatedAt);
-    }
-
-    match /users_private/{userId} {
-      allow get: if isVaultA() && isOwner(userId);
-      allow list: if false;
-      allow create: if isVaultA()
-        && isOwner(userId)
-        && request.auth.token.email_verified == true
-        && request.resource.data.uid == userId
-        && request.resource.data.email == request.auth.token.email
-        && isValidUserPrivate(request.resource.data);
-      allow update: if isVaultA()
-        && isOwner(userId)
-        && request.auth.token.email_verified == true
-        && request.resource.data.uid == userId
-        && areImmutableFieldsUnchanged(['uid', 'email'])
-        && isValidUserPrivate(request.resource.data);
-      allow delete: if isVaultA() && isOwner(userId);
-    }
-
-    match /identities/{orgHash} {
-      allow read, write: if false;
-    }
-
-    match /system_secrets/{secretId} {
-      allow read, write: if false;
-    }
-
-    match /system_quotas/{monthId} {
-      allow read, write: if false;
-    }
-
-    match /blind_cases/{blindCaseId} {
-      allow read, write: if false;
-    }
-
-    match /blind_evidences/{evidenceId} {
-      allow read, write: if false;
-    }
-
-    match /turnstile_consumptions/{tokenHash} {
-      allow read, write: if false;
-    }
-
     match /telemetry_events/{eventId} {
+      allow read, write: if false;
+    }
+
+    match /pdca_signals/{signalId} {
+      allow read, write: if false;
+    }
+
+    match /pow_consumptions/{powHash} {
       allow read, write: if false;
     }
 
